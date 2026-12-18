@@ -291,13 +291,57 @@ def test_stop_blocks_zombie_inbound(monkeypatch):
     ch._loop = MagicMock()
     ch._loop.is_running.return_value = True
     calls = []
-    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", lambda *a, **k: calls.append(a))
+
+    def capture(coro, loop):
+        calls.append(loop)
+        coro.close()  # This fake owns the submitted coroutine but has no running loop.
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", capture)
     ch._running = True
     ch._on_message_sync(MagicMock())
     assert len(calls) == 1
     ch._running = False
     ch._on_message_sync(MagicMock())
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("outcome", ["scheduled", "closed", "unexpected", "stopped", "idle", "missing"])
+def test_sync_bridge_coroutine_ownership(monkeypatch, outcome):
+    """An event loop can close between is_running() and call_soon_threadsafe()."""
+    ch = _channel()
+    ch._running = outcome != "stopped"
+    loop = MagicMock()
+    loop.is_running.return_value = outcome != "idle"
+    loop.is_closed.return_value = False
+    ch._loop = None if outcome == "missing" else loop
+    submitted = []
+    failure = RuntimeError("scheduling failed")
+
+    def submit(coro, target):
+        assert target is loop
+        submitted.append(coro)
+        if outcome == "closed":
+            loop.is_closed.return_value = True
+            loop.is_running.return_value = False
+        if outcome in {"closed", "unexpected"}:
+            raise failure
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", submit)
+    error = None
+    try:
+        try:
+            ch._on_message_sync(MagicMock())
+        except RuntimeError as exc:
+            error = exc
+        assert error is (failure if outcome == "unexpected" else None)
+        if outcome in {"stopped", "idle", "missing"}:
+            assert not submitted
+        else:
+            assert len(submitted) == 1
+            assert (submitted[0].cr_frame is None) == (outcome != "scheduled")
+    finally:
+        for coro in submitted:
+            coro.close()
 
 
 async def test_quiesced_intake_drops_scheduled_handler_that_resumes_after_stop():

@@ -1,0 +1,7 @@
+{
+  "changed": [
+    "src/main/java/com/crm/ai/ainative/wtable/JdbcWtableStore.java",
+    "src/test/java/com/crm/ai/ainative/wtable/JdbcWtableStoreTest.java"
+  ],
+  "added": []
+}

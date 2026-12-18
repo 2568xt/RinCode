@@ -49,6 +49,7 @@ class TurnTerminalState(StrEnum):
     PROVIDER_FAILED = "provider_failed"
     ERROR = "error"
     CANCELLED = "cancelled"
+    EXHAUSTED = "exhausted"
 
 
 MEASURABLE_TRIAL_STATUSES = frozenset({TrialStatus.PASSED, TrialStatus.TASK_FAILED, TrialStatus.TASK_TIMEOUT})

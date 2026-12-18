@@ -13,6 +13,8 @@
     "postinstall": "install-electron",
     "type-check": "tsc --noEmit -p tsconfig.json",
     "test:e2e": "npm run build && node scripts/verify-desktop.cjs",
+    "test:changes": "npm run build && node scripts/verify-changes.cjs",
+    "demo:changes": "npm run build && node scripts/demo-changes.cjs",
     "test:models": "node scripts/verify-models.cjs"
   },
   "dependencies": {

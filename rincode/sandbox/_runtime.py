@@ -1,8 +1,8 @@
 """Internal Helper：构造 Rooted at RinCode Data Dir 的 BoxLite Runtime。
 
-RinCode 内所有 BoxLite Usage，包括 `BoxliteExecutor` 与 `SandboxDebugServer`，都通过这里取得 Runtime，
+交互式 `BoxliteExecutor` 与 `SandboxDebugServer` 通过这里取得 Runtime，
 使其 ``home_dir`` 中的 DB、Images、Layers 位于 ``<data_dir>/sandbox/boxlite``，而不是 BoxLite 默认
-``~/.boxlite``。
+``~/.boxlite``。维护验收单独使用 sandbox/rv 目录，不与交互会话共享来宾或锁。
 
 Runtime 按 ``(Boxlite class, home_dir)`` Memoised。BoxLite Rust Core 会为每个 Home Dir 取得
 Process-wide Filesystem Lock，且只有 ``Boxlite`` Instance 被 Drop 才释放；每次调用都新建 Instance 会
@@ -36,3 +36,28 @@ def get_boxlite_runtime() -> "_boxlite_t.Boxlite":
         rt = boxlite.Boxlite(boxlite.Options(home_dir=home))
         _runtime_cache[key] = rt
     return rt
+
+
+def network_spec(allow_net: bool | list[str]) -> Any:
+    """Translate the validated config using the pinned SDK's network API."""
+    import boxlite
+
+    if allow_net is False:
+        return boxlite.NetworkSpec(mode="disabled")
+    if allow_net is True:
+        return boxlite.NetworkSpec(mode="enabled")
+    if not isinstance(allow_net, list) or not allow_net:
+        raise ValueError("allow_net must be a boolean or nonempty allowlist")
+    return boxlite.NetworkSpec(mode="enabled", allow_net=allow_net)
+
+
+async def ensure_pinned_image(runtime: Any, reference: str) -> bool:
+    """Resolve a platform manifest before boot. Box.create alone does not pull it."""
+    expected = reference.partition("@")[2]
+    if not expected.startswith("sha256:"):
+        return False
+    images = await runtime.images.list()
+    if not any(item.reference == reference for item in images):
+        await runtime.images.pull(reference)
+        images = await runtime.images.list()
+    return any(item.reference == reference and item.id == expected for item in images)

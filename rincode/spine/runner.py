@@ -12,7 +12,7 @@ Spine 只声明 ``TurnRunner`` protocol，Agent Loop 提供实现；Spine 从不
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 from rincode.spine.events import RunnerEvent, Usage
 from rincode.spine.turn import TurnRequest
@@ -45,6 +45,8 @@ class TurnOutcome:
     context_path: str | None = None
     context_fallback_reason: str | None = None
     skill_source_failures: tuple[str, ...] = ()
+    status: Literal["completed", "exhausted"] = "completed"
+    stop_reason: str | None = None
 
 
 @runtime_checkable

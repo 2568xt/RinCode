@@ -22,6 +22,7 @@ from typing import get_args
 from loguru import logger
 
 from rincode.spine._barrier import finish_barrier
+from rincode.spine.admission import AdmissionController, AdmissionLimits, pool_for
 from rincode.spine.events import RunnerEvent, TurnEnded, TurnEvent, TurnFailed, TurnStarted
 from rincode.spine.runner import Emit, TurnOutcome, TurnRunner
 from rincode.spine.turn import BusyPolicy, Origin, TurnRequest
@@ -32,10 +33,6 @@ EventSink = Callable[[TurnEvent], Awaitable[None]]
 # 使用 tuple 而不是 union，避免类型检查器把下方守卫标成不可达并诱使删除；
 # 它是 lifecycle emit 的唯一强制检查。
 _RUNNER_EVENT_TYPES = get_args(RunnerEvent)
-
-# Runtime 来源共享 system pool。此处 SUBAGENT 指结果重注入 Turn；subagent
-# 自身执行位于 scheduler 之外，并受独立门禁控制。
-_SYSTEM_ORIGINS = (Origin.CRON, Origin.SUBAGENT)
 
 _DEFAULT_IDLE_TTL = 300.0  # lane 空闲多久后由 reaper 回收（秒）
 _SWEEP_INTERVAL = 60.0  # reaper 两次扫描的间隔（秒）
@@ -73,20 +70,26 @@ class OriginPools:
         self._system = asyncio.Semaphore(system)
 
     def for_origin(self, origin: Origin) -> asyncio.Semaphore:
-        if origin is Origin.USER:
-            return self._user
-        if origin in _SYSTEM_ORIGINS:
-            return self._system
-        # 明确失败：新 origin 必须主动选择 pool，不得通过回退静默进入 system pool。
-        raise ValueError(f"no pool mapping for origin {origin!r}")
+        return self._user if pool_for(origin) == "user" else self._system
 
 
 class Lane:
-    def __init__(self, runner: TurnRunner, pools: OriginPools, sink: EventSink, conversation_id: str):
+    def __init__(
+        self,
+        runner: TurnRunner,
+        pools: OriginPools,
+        sink: EventSink,
+        conversation_id: str,
+        *,
+        admission: AdmissionController | None = None,
+        on_idle: Callable[[str], None] | None = None,
+    ):
         self._runner = runner
         self._pools = pools
         self._sink = sink
         self._conversation_id = conversation_id
+        self._admission = admission
+        self._on_idle = on_idle
         self._pending: deque[tuple[TurnRequest, asyncio.Future]] = deque()
         self._worker: asyncio.Task | None = None
         self._run_task: asyncio.Task | None = None
@@ -118,7 +121,13 @@ class Lane:
             # 像普通 Turn 一样入队运行。
             self._enqueue(req, fut)
         if self._worker is None or self._worker.done():
-            self._worker = loop.create_task(self._run_worker())
+            worker = self._run_worker()
+            try:
+                self._worker = loop.create_task(worker)
+            except BaseException:
+                worker.close()
+                self._pending.remove((req, fut))
+                raise
         return fut
 
     def _enqueue(self, req: TurnRequest, fut: asyncio.Future, *, front: bool = False) -> None:
@@ -137,6 +146,22 @@ class Lane:
                 _DEPTH_WARN_THRESHOLD,
             )
 
+    def _resolve(self, origin: Origin, fut: asyncio.Future, outcome: TurnOutcome | None = None) -> None:
+        if not fut.done():
+            # Release before waking the caller. A queued cancellation must free
+            # capacity even if the caller immediately resubmits without awaiting.
+            if self._admission is not None:
+                self._admission.release(origin, self._conversation_id)
+            fut.set_result(outcome)
+
+    def _retire_if_empty(self) -> None:
+        if self._on_idle is not None and not self.has_pending_or_running():
+            if self._worker is not None and self._worker is not asyncio.current_task():
+                # Last request cancelled before the worker got its first time slice.
+                self._worker.cancel()
+            callback, self._on_idle = self._on_idle, None
+            callback(self._conversation_id)
+
     def cancel_turn(self, fut: asyncio.Future) -> None:
         """按 `TurnHandle` 的 future 取消一个 Turn，同时保持 Worker 的终态所有权。
 
@@ -148,17 +173,18 @@ class Lane:
         """
         if fut.done():
             return
-        for i, (_req, queued) in enumerate(self._pending):
+        for i, (req, queued) in enumerate(self._pending):
             if queued is fut:
                 del self._pending[i]
-                fut.set_result(None)
+                self._resolve(req.origin, fut)
+                self._retire_if_empty()
                 return
-        for i, (_req, pending_inject) in enumerate(self._inject_mailbox):
+        for i, (req, pending_inject) in enumerate(self._inject_mailbox):
             if pending_inject is fut:
                 # inject 仍在 mailbox、尚未合并时可以取消自身。drain/合并后它不再
                 # 位于此处，此时取消其 handle 不产生效果，也无法杀死 Host Turn。
                 del self._inject_mailbox[i]
-                fut.set_result(None)
+                self._resolve(req.origin, fut)
                 return
         if fut is self._running_fut and self._run_task is not None and not self._run_task.done():
             self._run_task.cancel()
@@ -202,15 +228,14 @@ class Lane:
         """
         stopped = 0
         while self._pending:
-            _req, fut = self._pending.popleft()
-            if not fut.done():
-                fut.set_result(None)  # 入队 Turn 从未运行，以 cancelled 完成
+            req, fut = self._pending.popleft()
+            self._resolve(req.origin, fut)
             stopped += 1
         while self._inject_mailbox:
-            _req, fut = self._inject_mailbox.popleft()
-            if not fut.done():
-                fut.set_result(None)  # 未 drain 的 inject，以 cancelled 完成且不再恢复
+            req, fut = self._inject_mailbox.popleft()
+            self._resolve(req.origin, fut)
             stopped += 1
+        self._retire_if_empty()
         return stopped
 
     def cancel(self) -> int:
@@ -259,8 +284,7 @@ class Lane:
                     # 作为唯一 resolver，在每个退出路径完成 future，包括 task body
                     # 及其 handler 运行前就发生的取消。合并后的 inject 在 _run_turn
                     # 内完成，不在这里处理。
-                    if not fut.done():
-                        fut.set_result(outcome)
+                    self._resolve(req.origin, fut, outcome)
                     # Turn 未 drain 的 inject 回退为新的 APPEND Turn，确保消息不丢失。
                     # USER inject 会记录该回退，便于排查“为何没有完成注入”。
                     while self._inject_mailbox:
@@ -278,6 +302,7 @@ class Lane:
         # 避免与退出竞争的 submit 丢失唤醒；同样的无 await 区间也保证该时间戳
         # 与 submit 清除动作之间的原子性。
         self._idle_since = time.monotonic()
+        self._retire_if_empty()
 
     def _make_emit(self, req: TurnRequest) -> Emit:
         async def emit(event: RunnerEvent) -> None:
@@ -330,14 +355,14 @@ class Lane:
         return
 
     async def _run_turn(self, req: TurnRequest) -> TurnOutcome | None:
-        chained: list[asyncio.Future] = []
+        chained: list[tuple[Origin, asyncio.Future]] = []
 
         def drain() -> list[TurnRequest]:
             # 读取并移除待处理 inject，把每个都链接到当前 Turn。从 mailbox 移除后，
             # /stop 不会再同时完成它们，从而保证每个 future 只有一个 resolver。
             drained = list(self._inject_mailbox)
             self._inject_mailbox.clear()
-            chained.extend(fut for _req, fut in drained)
+            chained.extend((item.origin, fut) for item, fut in drained)
             return [req for req, _fut in drained]
 
         outcome: TurnOutcome | None = None
@@ -398,9 +423,8 @@ class Lane:
             finally:
                 # 已 drain 的 inject 共享当前 Turn 的 outcome，取消/失败时为 None；
                 # 由合并它的 Turn 在此完成，而不是由 worker 完成。
-                for inject_fut in chained:
-                    if not inject_fut.done():
-                        inject_fut.set_result(outcome)
+                for origin, inject_fut in chained:
+                    self._resolve(origin, inject_fut, outcome)
             latency_ms = (time.monotonic() - run_start) * 1000
             turn_span.set(semconv.spine_turn_ended(outcome, latency_ms))
             await self._emit_terminal(
@@ -411,6 +435,8 @@ class Lane:
                     conversation_id=self._conversation_id,
                     tool_calls=outcome.tool_calls,
                     tool_failures=outcome.tool_failures,
+                    status=outcome.status,
+                    stop_reason=outcome.stop_reason,
                 )
             )
             return outcome
@@ -447,12 +473,15 @@ class Scheduler:
     仍保证进入四种结束路径之一。
     """
 
-    def __init__(self, runner: TurnRunner, pools: OriginPools, sink: EventSink):
+    def __init__(
+        self, runner: TurnRunner, pools: OriginPools, sink: EventSink, *, limits: AdmissionLimits | None = None
+    ):
         self._loop = asyncio.get_running_loop()  # home loop；submit 必须来自这里
         self._runner = runner
         self._pools = pools
         self._sink = sink
         self._lanes: dict[str, Lane] = {}
+        self._admission = AdmissionController(limits) if limits is not None else None
         self._draining = False
         self._reaper: asyncio.Task | None = None
         self._shutdown_task: asyncio.Task[None] | None = None
@@ -467,16 +496,45 @@ class Scheduler:
             raise SchedulerDrainingError("scheduler is draining; new turns are not accepted")
         policy = self._effective_busy(req)
         conversation_id = self._conversation_id(req)
+        if self._admission is not None:
+            # Check before lane allocation or any side effect of INTERRUPT.
+            self._admission.acquire(req.origin, conversation_id)
         lane = self._lanes.get(conversation_id)
         if lane is None:
-            lane = Lane(self._runner, self._pools, self._sink, conversation_id)
+            lane = Lane(
+                self._runner,
+                self._pools,
+                self._sink,
+                conversation_id,
+                admission=self._admission,
+                on_idle=self._retire if self._admission is not None else None,
+            )
             self._lanes[conversation_id] = lane
-        handle = TurnHandle(lane, lane.submit(req, policy))
+        try:
+            handle = TurnHandle(lane, lane.submit(req, policy))
+        except BaseException:
+            if self._admission is not None:
+                self._admission.rollback(req.origin, conversation_id)
+                if not lane.has_pending_or_running():
+                    self._retire(conversation_id)
+            raise
         # 与第一个 lane 一起惰性启动 reaper，模式与 lane worker 相同；
         # 没有剩余 lane 时它会自行终止。
-        if self._reaper is None or self._reaper.done():
+        if self._admission is None and (self._reaper is None or self._reaper.done()):
             self._reaper = self._loop.create_task(self._reap_loop())
         return handle
+
+    def _retire(self, conversation_id: str) -> None:
+        # Gateway lane state ends with the worker. Conversation history lives
+        # outside the queue and a burst of distinct IDs must not linger for a TTL.
+        self._lanes.pop(conversation_id, None)
+
+    def admission_snapshot(self) -> dict:
+        return {
+            "draining": self._draining,
+            "lanes": len(self._lanes),
+            **(self._admission.snapshot() if self._admission is not None else {"limits": None}),
+        }
 
     def cancel_conversation(self, conversation_id: str) -> int:
         """按 ``conversation_id`` 执行 `/stop`，取消运行中 Turn 并排空该 Lane。
@@ -516,7 +574,7 @@ class Scheduler:
             self._sweep(time.monotonic())
 
     async def _finish_shutdown(self, grace: float) -> None:
-        for lane in self._lanes.values():
+        for lane in tuple(self._lanes.values()):
             lane.drain_pending()  # 阶段 2：清除队列和 mailbox 中的工作
         # seal 与 drain 之间不得 await，使未启动工作在宽限窗口允许运行中 Turn
         # 结束并把 mailbox 回退成新 Turn 前，以原子方式完成。

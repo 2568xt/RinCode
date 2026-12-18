@@ -18,7 +18,9 @@ from typing import Any
 
 from loguru import logger
 
+from rincode.agent.subagent.task_store import SubagentTaskStore
 from rincode.agent.tools.base import ToolResult
+from rincode.agent.tools.execution import ToolExecutionContext, ToolInvocation
 from rincode.agent.tools.filesystem import EditFileTool, ListDirTool, ReadFileTool, WriteFileTool
 from rincode.agent.tools.registry import ToolRegistry
 from rincode.agent.tools.shell import ExecTool
@@ -36,13 +38,17 @@ _SPAWN_WINDOW_SECONDS = 3600
 
 
 class SubagentStatus(StrEnum):
+    QUEUED = "queued"
+    RUNNING = "running"
     COMPLETED = "completed"
     FAILED = "failed"
     EXHAUSTED = "exhausted"
+    CANCELLED = "cancelled"
+    INTERRUPTED = "interrupted"
 
     @property
     def failed(self) -> bool:
-        return self is not SubagentStatus.COMPLETED
+        return self not in {SubagentStatus.COMPLETED, SubagentStatus.QUEUED, SubagentStatus.RUNNING}
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +88,10 @@ class SubagentManager:
         max_concurrent: int = 4,
         max_spawns_per_hour: int = 30,
         state: Path | None = None,
+        disabled_tools: set[str] | None = None,
+        max_iterations: int = 15,
+        deadline_seconds: float = 900.0,
+        context_window_tokens: int = 65_536,
     ):
         from rincode.config.schema import ExecToolConfig
 
@@ -100,6 +110,17 @@ class SubagentManager:
         self.restrict_to_workspace = restrict_to_workspace
         self._sandbox_config = sandbox_config
         self._owned_ids = owned_ids
+        if max_iterations < 1:
+            raise ValueError("max_iterations must be positive")
+        if deadline_seconds <= 0:
+            raise ValueError("deadline_seconds must be positive")
+        self._disabled_tools = frozenset(disabled_tools or [])
+        self._max_iterations = max_iterations
+        self._deadline_seconds = deadline_seconds
+        self.context_window_tokens = context_window_tokens
+        self._owner_id = str(uuid.uuid4())
+        self._store = SubagentTaskStore(self.state, self._owner_id)
+        self._closed = False
         self._running_tasks: dict[str, asyncio.Task[SubagentOutcome]] = {}
         self._session_tasks: dict[str, set[str]] = {}  # 会话键 -> {任务 ID, ...}
         self._gate = asyncio.Semaphore(max_concurrent)
@@ -126,6 +147,8 @@ class SubagentManager:
         返回 String 只说明 Started，完成结果稍后经 Spine Reinjection 通知。方法不等待 Subagent
         业务完成，也不占用 Semaphore；实际 Resource Gate 在 Background Task 内。
         """
+        if self._closed:
+            return ToolResult("Spawn refused: subagent manager is closed.", failed=True)
         quota_key = session_key or "default"
         now = time.monotonic()
         window = self._session_spawn_times.setdefault(quota_key, deque())
@@ -150,17 +173,17 @@ class SubagentManager:
         display_label = label or task[:30] + ("..." if len(task) > 30 else "")
         origin = {"channel": origin_channel, "chat_id": origin_chat_id, "session_key": quota_key}
 
+        self._store.create(task_id=task_id, session_key=quota_key, label=display_label)
         bg_task = asyncio.create_task(self._run_subagent(task_id, task, display_label, origin))
         self._running_tasks[task_id] = bg_task
-        if session_key:
-            self._session_tasks.setdefault(session_key, set()).add(task_id)
+        self._session_tasks.setdefault(quota_key, set()).add(task_id)
 
         def _cleanup(_: asyncio.Task[SubagentOutcome]) -> None:
             self._running_tasks.pop(task_id, None)
-            if session_key and (ids := self._session_tasks.get(session_key)):
+            if ids := self._session_tasks.get(quota_key):
                 ids.discard(task_id)
                 if not ids:
-                    del self._session_tasks[session_key]
+                    del self._session_tasks[quota_key]
 
         bg_task.add_done_callback(_cleanup)
 
@@ -186,17 +209,39 @@ class SubagentManager:
 
         try:
             # 每个子 Agent 运行独立沙箱虚拟机，需限制数量，避免大规模扇出耗尽宿主机资源。
-            async with self._gate:
-                executor = build_executor(self._sandbox_config, self.workspace, self._owned_ids)
-                async with executor:
-                    outcome = await self._run_subagent_inner(task_id, task, label, origin, executor)
+            async with asyncio.timeout(self._deadline_seconds):
+                async with self._gate:
+                    self._store.update(task_id, status=SubagentStatus.RUNNING.value)
+                    executor = build_executor(self._sandbox_config, self.workspace, self._owned_ids)
+                    async with executor:
+                        outcome = await self._run_subagent_inner(task_id, task, label, origin, executor)
         except asyncio.CancelledError:
+            self._store.update(task_id, status=SubagentStatus.CANCELLED.value, delivery_status="cancelled")
             raise
+        except TimeoutError:
+            outcome = SubagentOutcome(
+                SubagentStatus.FAILED,
+                f"Error: subagent deadline exceeded after {self._deadline_seconds:g}s.",
+            )
         except Exception as e:
             logger.error("Subagent [{}] failed: {}", task_id, e)
             outcome = SubagentOutcome(SubagentStatus.FAILED, f"Error: {str(e)}")
 
-        await self._announce_result(task_id, label, task, outcome.result, origin, outcome.status)
+        self._store.update(
+            task_id,
+            status=outcome.status.value,
+            result=outcome.result,
+            delivery_status="pending",
+        )
+        try:
+            await self._announce_result(task_id, label, task, outcome.result, origin, outcome.status)
+        except Exception as exc:
+            logger.error("Subagent [{}] result delivery failed: {}", task_id, exc)
+            self._store.update(task_id, delivery_status="failed")
+        else:
+            # submit 只说明已交给 Spine，无法证明用户侧 Sink 已收到；由后续可验证
+            # 的 delivery handle 接线再提升为 delivered，当前绝不虚报完成交付。
+            self._store.update(task_id, delivery_status="submitted")
         return outcome
 
     async def _run_subagent_inner(
@@ -209,7 +254,7 @@ class SubagentManager:
     ) -> SubagentOutcome:
         try:
             # 构建子 Agent 工具，不包含 message 和 spawn
-            tools = ToolRegistry()
+            tools = ToolRegistry(disabled_tools=self._disabled_tools)
             allowed_dir = self.workspace if self.restrict_to_workspace else None
             tools.register(ReadFileTool(workspace=self.workspace, allowed_dir=allowed_dir))
             tools.register(WriteFileTool(workspace=self.workspace, allowed_dir=allowed_dir))
@@ -234,17 +279,31 @@ class SubagentManager:
             ]
 
             # 在有限迭代次数内运行 Agent Loop
-            max_iterations = 15
             iteration = 0
             final_result: str | None = None
 
-            while iteration < max_iterations:
+            while iteration < self._max_iterations:
                 iteration += 1
 
-                response = await self.provider.chat_with_retry(
+                from rincode.agent.request_budget import RequestBudgetExceeded, prepare_request_budget
+                from rincode.utils.helpers import estimate_prompt_tokens_chain
+
+                reserved_output = int(getattr(getattr(self.provider, "generation", None), "max_tokens", 8192) or 8192)
+                prepared = prepare_request_budget(
                     messages=messages,
                     tools=tools.get_definitions(),
+                    context_window_tokens=self.context_window_tokens,
+                    reserved_output_tokens=reserved_output,
+                    estimate_tokens=lambda current_messages, current_tools: estimate_prompt_tokens_chain(
+                        self.provider, self.model, current_messages, current_tools
+                    ),
+                    required_message_indices={0, 1},
+                )
+                response = await self.provider.chat_with_retry(
+                    messages=prepared.messages,
+                    tools=prepared.tools,
                     model=self.model,
+                    max_tokens=reserved_output,
                 )
 
                 if response.has_tool_calls:
@@ -258,13 +317,27 @@ class SubagentManager:
                         )
                     )
 
-                    # 执行工具
+                    # 由 Registry 判定连续 READ 段可安全并行；写入与执行型调用保持顺序。
+                    invocations = []
                     for tool_call in response.tool_calls:
                         args_str = json.dumps(tool_call.arguments, ensure_ascii=False)
                         logger.debug(
                             "Subagent [{}] executing: {} with arguments: {}", task_id, tool_call.name, args_str
                         )
-                        result = await tools.execute(tool_call.name, tool_call.arguments, tool_call.id)
+                        invocations.append(
+                            ToolInvocation(
+                                tool_call.name,
+                                tool_call.arguments,
+                                ToolExecutionContext(
+                                    call_id=tool_call.id,
+                                    session_key=origin["session_key"],
+                                    iteration=iteration,
+                                    origin="subagent",
+                                ),
+                            )
+                        )
+                    executions = await tools.execute_many(invocations)
+                    for tool_call, execution in zip(response.tool_calls, executions, strict=True):
                         # 子 Agent 循环同样是不可信数据路径，需像主循环的 add_tool_result 一样
                         # 对工具输出设置边界。
                         messages.append(
@@ -272,14 +345,14 @@ class SubagentManager:
                                 "role": "tool",
                                 "tool_call_id": tool_call.id,
                                 "name": tool_call.name,
-                                "content": wrap_untrusted(result, source=tool_call.name),
+                                "content": wrap_untrusted(execution.result, source=tool_call.name),
                             }
                         )
                 else:
                     final_result = response.content
                     break
             else:
-                final_result = f"Iteration budget exhausted after {max_iterations} iterations without a final response."
+                final_result = f"Iteration budget exhausted after {self._max_iterations} iterations without a final response."
                 logger.warning("Subagent [{}] exhausted its iteration budget", task_id)
                 return SubagentOutcome(SubagentStatus.EXHAUSTED, final_result)
 
@@ -289,6 +362,8 @@ class SubagentManager:
             logger.info("Subagent [{}] completed successfully", task_id)
             return SubagentOutcome(SubagentStatus.COMPLETED, final_result)
 
+        except RequestBudgetExceeded as e:
+            return SubagentOutcome(SubagentStatus.FAILED, f"Error: subagent request budget exceeded: {str(e)}")
         except Exception as e:
             logger.error("Subagent [{}] failed: {}", task_id, e)
             return SubagentOutcome(SubagentStatus.FAILED, f"Error: {str(e)}")
@@ -319,6 +394,8 @@ class SubagentManager:
             SubagentStatus.COMPLETED: "completed successfully",
             SubagentStatus.FAILED: "failed",
             SubagentStatus.EXHAUSTED: "failed: iteration budget exhausted",
+            SubagentStatus.CANCELLED: "cancelled",
+            SubagentStatus.INTERRUPTED: "interrupted",
         }[status]
 
         # 子 Agent 结果可受攻击者影响，因为它可能抓取了网页或读取了文件。
@@ -399,19 +476,59 @@ Stay focused on the assigned task. Your final response will be reported back to 
         等待 Sandbox cleanup。随后删除该 Session Rate-limit Window，避免 Long-lived Process 为每个
         已销毁 Session 永久保留 Key。其他 Session Task 与 Quota 不受影响。
         """
-        tasks = [
-            self._running_tasks[tid]
+        if self._closed:
+            return 0
+        task_pairs = [
+            (tid, self._running_tasks[tid])
             for tid in self._session_tasks.get(session_key, [])
             if tid in self._running_tasks and not self._running_tasks[tid].done()
         ]
-        for t in tasks:
+        for _, t in task_pairs:
             t.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        for task_id, _ in task_pairs:
+            self._store.update(task_id, status=SubagentStatus.CANCELLED.value, delivery_status="cancelled")
+        if task_pairs:
+            await asyncio.gather(*(task for _, task in task_pairs), return_exceptions=True)
         # 销毁时删除当前会话的限流项。剪裁只会清空双端队列，不会删除键；
         # 如果不在此处清理，字典会在整个进程生命周期内为每个会话保留一项。
         self._session_spawn_times.pop(session_key, None)
-        return len(tasks)
+        return len(task_pairs)
+
+    async def close(self) -> None:
+        """拒绝新任务并取消、等待所有已登记的后台任务完成清理。"""
+        self._closed = True
+        task_pairs = [(task_id, task) for task_id, task in self._running_tasks.items() if not task.done()]
+        for task_id, _ in task_pairs:
+            self._store.update(task_id, status=SubagentStatus.CANCELLED.value, delivery_status="cancelled")
+        for _, task in task_pairs:
+            task.cancel()
+        if task_pairs:
+            await asyncio.gather(*(task for _, task in task_pairs), return_exceptions=True)
+        self._session_spawn_times.clear()
+        self._store.close()
+
+    def get_task(self, task_id: str, *, session_key: str) -> dict[str, Any] | None:
+        """返回当前会话拥有的一项持久任务记录。"""
+        record = self._store.get(task_id, session_key=session_key)
+        return self._public_task(record) if record else None
+
+    def list_tasks(self, *, session_key: str, limit: int = 100) -> list[dict[str, Any]]:
+        """按最近更新时间返回当前会话的有界持久任务记录。"""
+        if limit < 1 or limit > 100:
+            raise ValueError("limit must be between 1 and 100")
+        return [self._public_task(record) for record in self._store.list(session_key=session_key, limit=limit)]
+
+    @staticmethod
+    def _public_task(record: dict[str, Any]) -> dict[str, Any]:
+        """隐藏 owner/存储细节，只暴露 RPC 可安全按会话返回的任务视图。"""
+        return {
+            "task_id": record["task_id"],
+            "label": record["label"],
+            "status": record["status"],
+            "delivery_state": record["delivery_status"],
+            "requires_reconciliation": record["delivery_status"] == "reconciliation_required",
+            "result": record["result"],
+        }
 
     def get_running_count(self) -> int:
         """返回 Manager Registry 中当前 Running Subagent Task 数量。

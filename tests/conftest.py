@@ -10,6 +10,10 @@ import os
 
 import pytest
 
+# Some provider modules import LiteLLM during collection, before fixtures run.
+# Use its bundled metadata by default. Explicit live runs may override this.
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+
 _OPT_IN_MARKERS = (
     "real_llm",
     "llm_judge",

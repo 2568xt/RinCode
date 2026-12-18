@@ -177,7 +177,9 @@ class CuratorArchiveStore:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return {}
-        items = raw.get("items", []) if isinstance(raw, dict) else []
+        if not isinstance(raw, dict) or raw.get("session_key") != session_key:
+            return {}
+        items = raw.get("items", [])
         out: dict[int, dict[str, Any]] = {}
         for item in items:
             if isinstance(item, dict) and isinstance(item.get("id"), int):
@@ -416,24 +418,30 @@ class CuratorAssembler:
     ) -> tuple[AssembledContext, dict[str, Any]]:
         working_state = plan.working_state_injection or None
         protected_ids = {item.id for item in state.manifest if item.protected}
+        archive_ids, archive_errors = self._archive_message_ids(state, plan.include_archive_refs)
 
         messages, outcome = self.trimmer.trim(
             session_messages=state.session_messages,
-            ids=plan.include_message_ids,
-            protected_ids=protected_ids,
+            ids=sorted(set(plan.include_message_ids) | archive_ids),
+            protected_ids=protected_ids | archive_ids,
             priority_scores={item.id: item.relevance for item in state.manifest},
             reserved_output=state.budget.reserved_output,
             build_messages=lambda h: self._full_messages(state.prefix, h, working_state),
         )
 
+        if not archive_ids.issubset(outcome.included_ids):
+            archive_errors.append("archive_ref_not_included: selected history was removed")
         validation = {
-            "ok": outcome.ok,
+            "ok": outcome.ok and not archive_errors,
             "total_tokens": outcome.estimated_tokens,
             "max_prompt_tokens": outcome.max_prompt_tokens,
             "over_by": outcome.over_by,
             "source": outcome.source,
             "included_message_ids": outcome.included_ids,
             "assembler_warnings": outcome.warnings,
+            "errors": archive_errors,
+            "archive_message_ids": sorted(archive_ids),
+            "included_archive_refs": list(dict.fromkeys(plan.include_archive_refs)) if not archive_errors else [],
         }
         return AssembledContext(
             messages=messages,
@@ -445,9 +453,38 @@ class CuratorAssembler:
             },
         ), validation
 
+    def _archive_message_ids(self, state: CuratorState, refs: list[str]) -> tuple[set[int], list[str]]:
+        """Resolve current-session references against the append-only log, without file I/O.
+
+        Include the nearest user anchor and tool closure, not the whole turn: unrelated
+        tool output can be arbitrarily large. Explicit references must survive trimming.
+        """
+        if not refs:
+            return set(), []
+        anchors: dict[int, int] = {}
+        anchor: int | None = None
+        for mid, message in enumerate(state.session_messages):
+            if message.get("role") == "user":
+                anchor = mid
+            if anchor is not None:
+                anchors[mid] = anchor
+        required: set[int] = set()
+        errors: list[str] = []
+        for ref in dict.fromkeys(refs):
+            ids = {item.id for item in state.manifest if item.archived and item.archive_ref == ref}
+            if not ids or not ids.issubset(anchors):
+                errors.append(f"unknown_or_unavailable_archive_ref: {ref}")
+                continue
+            selected = self.trimmer.canonical_ids(state.session_messages, list(ids | {anchors[mid] for mid in ids}))
+            if not ids.issubset(selected):
+                errors.append(f"archive_ref_not_included: {ref}")
+                continue
+            required.update(selected)
+        return required, errors
+
     def validate_candidate(self, state: CuratorState, plan: ContextPlan) -> dict[str, Any]:
         assembled, validation = self.build(state, plan)
-        errors = self.trimmer.structural_errors(assembled.messages)
+        errors = validation["errors"] + self.trimmer.structural_errors(assembled.messages)
         validation["ok"] = bool(validation["ok"] and not errors)
         validation["errors"] = errors
         validation["retry_allowed"] = not validation["ok"]
@@ -780,6 +817,7 @@ class CuratorBuildContextTool(_CuratorTool):
                     "accepted": True,
                     "final_total_tokens": validation.get("total_tokens"),
                     "included_message_ids": validation.get("included_message_ids"),
+                    "included_archive_refs": validation.get("included_archive_refs", []),
                     "assembler_warnings": validation.get("assembler_warnings", []),
                 }
             )
@@ -799,7 +837,14 @@ def _plan_schema(required: bool) -> dict[str, Any]:
         "type": "object",
         "properties": {
             "include_message_ids": {"type": "array", "items": {"type": "integer"}},
-            "include_archive_refs": {"type": "array", "items": {"type": "string"}},
+            "include_archive_refs": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "Exact archive references in this session's manifest. Selects original messages "
+                    "with user anchors and tool pairs; unknown references or insufficient budget reject the plan."
+                ),
+            },
             "memory_sections": {"type": "array", "items": {"type": "string"}},
             "working_state_injection": {"type": "string"},
             "drop_message_ids": {"type": "array", "items": {"type": "integer"}},

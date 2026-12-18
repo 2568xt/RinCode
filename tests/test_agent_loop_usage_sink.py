@@ -250,6 +250,12 @@ async def test_usage_sink_clears_known_cost_when_next_model_is_unpriced(workspac
 @pytest.mark.asyncio
 async def test_usage_sink_context_max_from_live_openrouter(workspace, monkeypatch):
     """An OpenRouter model LiteLLM lags on gets its real window from /models."""
+    import litellm
+
+    # Preserve the fallback precondition even when a newer model map adds
+    # this model. The catalog itself must supply the window exactly once.
+    monkeypatch.setattr(litellm, "get_model_info", lambda *args, **kwargs: {})
+    requests = []
     models = [
         {
             "id": "deepseek/deepseek-v4-pro",
@@ -259,6 +265,7 @@ async def test_usage_sink_context_max_from_live_openrouter(workspace, monkeypatc
     ]
 
     def handler(_req):
+        requests.append(str(_req.url))
         return httpx.Response(200, content=json.dumps({"data": models}))
 
     real_client = httpx.Client
@@ -293,3 +300,4 @@ async def test_usage_sink_context_max_from_live_openrouter(workspace, monkeypatc
 
     assert sink["context_max"] == 163840
     assert sink["context_used"] == 1500
+    assert requests == [pricing._OPENROUTER_MODELS_URL]

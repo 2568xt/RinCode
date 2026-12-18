@@ -590,8 +590,10 @@ async def _run_rpc_server_until_done(
             submission_ids=submission_ids,
         )
         if desktop:
+            from rincode.cli.desktop_changes import register_desktop_change_methods
             from rincode.cli.desktop_models import register_desktop_model_methods
 
+            register_desktop_change_methods(dispatcher, Path.cwd())
             register_desktop_model_methods(
                 dispatcher,
                 agent_loop_factory=_agent_loop_factory,

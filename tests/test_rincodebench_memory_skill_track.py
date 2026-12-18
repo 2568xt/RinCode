@@ -599,7 +599,7 @@ async def test_real_provider_worker_bootstrap_uses_stage_budget_scopes(
         )
     )
 
-    assert budget_exhausted["runtime_state"] == "completed"
+    assert budget_exhausted["runtime_state"] == "exhausted"
     assert budget_exhausted["failure_category"] == "task_budget_exhausted"
     assert budget_exhausted["usage"]["calls"] == 3
     assert budget_exhausted["usage"]["input_tokens"] > 0

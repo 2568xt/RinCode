@@ -5,7 +5,7 @@ const path = require('node:path');
 
 const { isMethodAllowed } = require('./allowlist.cjs');
 const { getSourceRoot, getPythonExecutable } = require('./metadata.cjs');
-const { RpcClient } = require('./rpc-client.cjs');
+const { RpcClient, RpcError } = require('./rpc-client.cjs');
 
 const READY_LINE_TIMEOUT_MS = 10000;
 const MAX_STDOUT_BUFFER_BYTES = 65536; // 64 KiB bound while awaiting ready line
@@ -327,7 +327,15 @@ class BackendManager {
       throw new Error(`Active backend is not ready (state: ${this.status.state})`);
     }
 
-    return this.rpcClient.rpc(method, params);
+    try {
+      return await this.rpcClient.rpc(method, params);
+    } catch (error) {
+      // Electron strips error.data across IPC. For reviews, pass only the backend's
+      // bounded public reason, never the internal message, trace, or transport error.
+      if (!method.startsWith('desktop.changes.')) throw error;
+      const reason = error instanceof RpcError && error.data?.public_message;
+      return { changeError: typeof reason === 'string' && reason ? reason.slice(0, 256) : '无法确认操作结果，请刷新后核对。' };
+    }
   }
 
   /**

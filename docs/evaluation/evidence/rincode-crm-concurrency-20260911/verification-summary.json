@@ -1,0 +1,18 @@
+{
+  "original": {
+    "tests": 6,
+    "failures": 0,
+    "errors": 2,
+    "skipped": 0
+  },
+  "fixed": {
+    "tests": 9,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0
+  },
+  "model": "deepseek/deepseek-v4-flash",
+  "productionFilesChanged": 1,
+  "testFilesChanged": 1,
+  "environmentFollowups": 1
+}

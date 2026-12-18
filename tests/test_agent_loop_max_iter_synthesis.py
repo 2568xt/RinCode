@@ -163,7 +163,11 @@ def _bind_synth(provider, max_iterations: int = 40):
         max_iterations=max_iterations,
         call_efficiency=CallEfficiency.disabled(),
         _strip_think=AgentLoop._strip_think,
+        context_window_tokens=65536,
     )
+    fake_self._request_output_limit = AgentLoop._request_output_limit.__get__(fake_self)
+    fake_self._prepare_model_request = AgentLoop._prepare_model_request.__get__(fake_self)
+    fake_self._chat_with_budget = AgentLoop._chat_with_budget.__get__(fake_self)
     return AgentLoop._synthesize_final_on_exhaustion.__get__(fake_self)
 
 

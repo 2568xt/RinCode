@@ -59,6 +59,18 @@ def _budget() -> TokenBudget:
     )
 
 
+def _force_slow_curator_with_legal_auxiliary_window(monkeypatch) -> None:
+    """让采样真实进入慢路径，且内部 Curator 的 2048 输出预留有合法输入余量。"""
+    monkeypatch.setattr(
+        "benchmarks.rincodebench.packs.context.runner.CONTEXT_BENCHMARK_WINDOW_TOKENS",
+        32_768,
+    )
+    monkeypatch.setattr(
+        "benchmarks.rincodebench.packs.context.pack.CONTEXT_BENCHMARK_WINDOW_TOKENS",
+        32_768,
+    )
+
+
 async def test_fifo_and_curator_factories_share_phase_a_and_swap_phase_b(
     tmp_path: Path,
 ) -> None:
@@ -236,6 +248,7 @@ async def test_runtime_context_runner_excludes_plugin_tools_and_uses_sealed_veri
     tmp_path: Path,
     monkeypatch,
 ) -> None:
+    _force_slow_curator_with_legal_auxiliary_window(monkeypatch)
     task = load_context_tasks(ContextTrack.CALIBRATION)[0]
     provider = _ArtifactProvider(task)
     plugin_tool_builds = 0
@@ -253,6 +266,7 @@ async def test_runtime_context_runner_excludes_plugin_tools_and_uses_sealed_veri
     config = Config()
     config.agents.defaults.model = provider.get_default_model()
     rincode_config = RinCodeConfig(base=config)
+    rincode_config.context.fast_path_threshold = 0.0
     runner = RuntimeContextTrialRunner(
         config=config,
         rincode_config=rincode_config,
@@ -311,16 +325,20 @@ async def test_runtime_context_runner_excludes_plugin_tools_and_uses_sealed_veri
 
 async def test_runtime_context_runner_counts_only_dispatched_provider_calls(
     tmp_path: Path,
+    monkeypatch,
 ) -> None:
+    _force_slow_curator_with_legal_auxiliary_window(monkeypatch)
     task = load_context_tasks(ContextTrack.CALIBRATION)[0]
     provider = _BudgetFallbackArtifactProvider(task)
     config = Config()
     config.agents.defaults.model = provider.get_default_model()
+    rincode_config = RinCodeConfig(base=config)
+    rincode_config.context.fast_path_threshold = 0.0
     pack = ContextPack(
         ContextTrack.CALIBRATION,
         runner=RuntimeContextTrialRunner(
             config=config,
-            rincode_config=RinCodeConfig(base=config),
+            rincode_config=rincode_config,
             provider=provider,
         ),
     )
@@ -362,12 +380,15 @@ async def test_runtime_context_runner_counts_only_dispatched_provider_calls(
 
 async def test_runtime_context_runner_classifies_dispatched_cancelled_usage_for_retry(
     tmp_path: Path,
+    monkeypatch,
 ) -> None:
+    _force_slow_curator_with_legal_auxiliary_window(monkeypatch)
     task = load_context_tasks(ContextTrack.CALIBRATION)[0]
     provider = _CancelledCuratorArtifactProvider(task)
     config = Config()
     config.agents.defaults.model = provider.get_default_model()
     rincode_config = RinCodeConfig(base=config)
+    rincode_config.context.fast_path_threshold = 0.0
     rincode_config.context.curator_timeout_seconds = 0.01
     pack = ContextPack(
         ContextTrack.CALIBRATION,

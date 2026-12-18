@@ -6,12 +6,14 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
 from rincode.cli.commands import app
+from rincode.maintenance import acceptance
 from rincode.maintenance.acceptance import _kill_process_group, _run_command
 
 runner = CliRunner()
@@ -85,6 +87,40 @@ def test_maintenance_acceptance_records_baseline_failure_then_candidate_pass(tmp
     assert (workspace / "app.py").read_bytes() == original
     assert report["command_sha256"]
     assert report["task_digest"]
+
+
+@pytest.mark.parametrize(
+    ("candidate_status", "expected_reason"),
+    [("passed", "execution_cleanup_failed"), ("timeout", "candidate_timeout")],
+)
+def test_cleanup_failure_cannot_approve_a_change_or_mask_a_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, candidate_status: str, expected_reason: str
+):
+    workspace, candidate, _ = _fixture(tmp_path)
+    (candidate / "app.py").write_text("def add(left, right): return left + right\n")
+    task = acceptance.MaintenanceTask(
+        workspace=workspace,
+        command=(sys.executable, "-c", "pass"),
+        allowed_paths=("app.py",),
+        protected_paths=("tests/",),
+    )
+
+    @contextmanager
+    def broken_cleanup(*, prefix: str):
+        root = tmp_path / prefix
+        root.mkdir()
+        yield str(root)
+        raise OSError("cleanup interrupted")
+
+    statuses = iter(["failed", candidate_status])
+    monkeypatch.setattr(acceptance.tempfile, "TemporaryDirectory", broken_cleanup)
+    monkeypatch.setattr(acceptance, "_run_command", lambda *args: {"status": next(statuses)})
+    report = acceptance.accept_maintenance_task(task, candidate)
+    assert report["accepted"] is False
+    assert report["reason"] == expected_reason
+    assert report["execution_error"] == "cleanup interrupted"
+    assert report["candidate_result"]["status"] == candidate_status
+    assert report["workspace_unchanged"] is True
 
 
 def test_maintenance_rejects_candidate_test_tampering_before_execution(tmp_path: Path):

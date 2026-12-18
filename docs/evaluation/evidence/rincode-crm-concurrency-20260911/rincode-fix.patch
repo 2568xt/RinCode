@@ -1,0 +1,241 @@
+--- a/src/main/java/com/crm/ai/ainative/wtable/JdbcWtableStore.java
++++ b/src/main/java/com/crm/ai/ainative/wtable/JdbcWtableStore.java
+@@ -134,7 +134,12 @@
+                 }
+                 long expiresAt = result.getLong(3);
+                 if (!result.wasNull() && expiresAt <= System.currentTimeMillis()) {
+-                    deleteInConnection(connection, zSpace, tableId, rowKey, colKey);
++                    // Only reclaim the row if it is still expired at delete time.  A
++                    // plain delete-by-key would race with a concurrent writer that
++                    // replaced this expired row with a fresh value, deleting that
++                    // new value.  The conditional delete leaves a valid replacement
++                    // (no expiry, or an expiry in the future) untouched.
++                    deleteExpiredInConnection(connection, zSpace, tableId, rowKey, colKey);
+                     return Optional.empty();
+                 }
+                 return Optional.of(new Entry(result.getBytes(1), result.getLong(2)));
+@@ -346,16 +351,6 @@
+         statement.setBytes(start + 3, colKey);
+     }
+
+-    private void deleteInConnection(Connection connection, boolean zSpace, int tableId,
+-                                    byte[] rowKey, byte[] colKey) throws SQLException {
+-        String sql = "DELETE FROM `" + tableName + "` WHERE `space_type`=? AND `table_id`=?"
+-                + " AND `row_key`=? AND `col_key`=?";
+-        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+-            bindKey(statement, zSpace, tableId, rowKey, colKey);
+-            statement.executeUpdate();
+-        }
+-    }
+-
+     private void deleteExpiredInConnection(Connection connection, boolean zSpace, int tableId,
+                                            byte[] rowKey, byte[] colKey) throws SQLException {
+         String sql = "DELETE FROM `" + tableName + "` WHERE `space_type`=? AND `table_id`=?"
+--- a/src/test/java/com/crm/ai/ainative/wtable/JdbcWtableStoreTest.java
++++ b/src/test/java/com/crm/ai/ainative/wtable/JdbcWtableStoreTest.java
+@@ -5,19 +5,30 @@
+ import org.junit.jupiter.api.BeforeEach;
+ import org.junit.jupiter.api.Test;
+
++import javax.sql.DataSource;
++import java.lang.reflect.InvocationTargetException;
++import java.lang.reflect.Method;
++import java.lang.reflect.Proxy;
+ import java.nio.charset.StandardCharsets;
++import java.sql.Connection;
++import java.sql.PreparedStatement;
++import java.sql.ResultSet;
++import java.sql.SQLException;
+ import java.util.ArrayList;
+ import java.util.List;
+ import java.util.concurrent.CountDownLatch;
+ import java.util.concurrent.ExecutorService;
+ import java.util.concurrent.Executors;
+ import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicBoolean;
+
+ import static org.junit.jupiter.api.Assertions.assertEquals;
+ import static org.junit.jupiter.api.Assertions.assertFalse;
+ import static org.junit.jupiter.api.Assertions.assertTrue;
+
+ class JdbcWtableStoreTest {
++
++    private static final String TABLE = "t_agent_paw_wtable";
+
+     private WtableClientHelper helper;
+
+@@ -84,6 +95,174 @@
+                 helper.zGet(5, "row", "counter").orElseThrow().getScore());
+     }
+
++    /**
++     * Regression for the expired-read TOCTOU: reader A observes an expired row and then
++     * deletes it by key. If another connection B writes a valid new value under the same
++     * key in between, A must not remove B's fresh value.
++     *
++     * <p>The race is forced deterministically (no sleeps): every {@code DELETE} statement
++     * issued by A's connection is wrapped so that, immediately before it executes, B writes
++     * a fresh value for the same key through an independent JDBC connection. With the buggy
++     * unconditional delete, A removes B's fresh value; with the fix it must survive.</p>
++     */
++    @Test
++    void getDoesNotDeleteFreshValueWrittenByAnotherConnection() throws Exception {
++        assertFreshConcurrentWriteSurvives(0);
++    }
++
++    @Test
++    void getDoesNotDeleteFreshValueWithTtlWrittenByAnotherConnection() throws Exception {
++        assertFreshConcurrentWriteSurvives(120);
++    }
++
++    private void assertFreshConcurrentWriteSurvives(int freshTtlSeconds) throws Exception {
++        int tableId = 7;
++        byte[] rowKey = bytes("row");
++        byte[] colKey = bytes("col");
++        JdbcDataSource dataSource = new JdbcDataSource();
++        dataSource.setURL("jdbc:h2:mem:wtable_race_" + System.nanoTime() + ";MODE=MySQL;DB_CLOSE_DELAY=-1");
++        WtableClientHelper plainWriter = new WtableClientHelper(new JdbcWtableStore(dataSource));
++
++        AtomicBoolean interleaved = new AtomicBoolean(false);
++        DataSource racing = deleteInterleavingDataSource(dataSource, () -> {
++            if (interleaved.compareAndSet(false, true)) {
++                try {
++                    // B: a different JDBC connection writes a fresh, valid value for the key.
++                    plainWriter.rawClient().set(tableId, rowKey, colKey, bytes("fresh-value"), 0,
++                            false, freshTtlSeconds);
++                } catch (WtableException e) {
++                    throw new IllegalStateException("concurrent writer failed", e);
++                }
++            }
++        });
++        WtableClientHelper reader = new WtableClientHelper(new JdbcWtableStore(racing));
++
++        // A: create a row, then force it into the past so the read observes it as expired.
++        reader.set(tableId, "row", "col", "stale-value");
++        forceExpired(dataSource, tableId, rowKey, colKey);
++
++        assertTrue(reader.getString(tableId, "row", "col").isEmpty(),
++                "an expired read must report a miss");
++        assertTrue(interleaved.get(),
++                "the interleaving hook did not run: the race was not actually exercised");
++        assertEquals("fresh-value", plainWriter.getString(tableId, "row", "col").orElseThrow(),
++                "get() must not delete a fresh value written by another connection");
++        assertEquals(1, countRows(dataSource, tableId, rowKey, colKey),
++                "exactly the fresh value must remain");
++    }
++
++    @Test
++    void getRemovesTrulyExpiredRecordAndReportsMiss() throws Exception {
++        int tableId = 8;
++        byte[] rowKey = bytes("row");
++        byte[] colKey = bytes("col");
++        JdbcDataSource dataSource = new JdbcDataSource();
++        dataSource.setURL("jdbc:h2:mem:wtable_expired_" + System.nanoTime() + ";MODE=MySQL;DB_CLOSE_DELAY=-1");
++        WtableClientHelper store = new WtableClientHelper(new JdbcWtableStore(dataSource));
++        store.set(tableId, "row", "col", "stale-value");
++        forceExpired(dataSource, tableId, rowKey, colKey);
++
++        assertTrue(store.getString(tableId, "row", "col").isEmpty(),
++                "a truly expired row must report a miss");
++        assertEquals(0, countRows(dataSource, tableId, rowKey, colKey),
++                "a truly expired row must still be cleaned up");
++    }
++
++    // -------------------- deterministic race harness --------------------
++
++    /**
++     * Wraps {@code delegate} so that the {@code beforeDelete} callback runs right before any
++     * {@code DELETE} statement prepared on a connection it hands out executes. The callback
++     * therefore executes on the same thread as the reader, giving a fully deterministic
++     * interleaving without timing assumptions.
++     */
++    private static DataSource deleteInterleavingDataSource(DataSource delegate, Runnable beforeDelete) {
++        return (DataSource) Proxy.newProxyInstance(
++                JdbcWtableStoreTest.class.getClassLoader(),
++                new Class<?>[]{DataSource.class},
++                (proxy, method, args) -> {
++                    Object result = invoke(delegate, method, args);
++                    if (result instanceof Connection connection && "getConnection".equals(method.getName())) {
++                        return deleteInterleavingConnection(connection, beforeDelete);
++                    }
++                    return result;
++                });
++    }
++
++    private static Connection deleteInterleavingConnection(Connection delegate, Runnable beforeDelete) {
++        return (Connection) Proxy.newProxyInstance(
++                JdbcWtableStoreTest.class.getClassLoader(),
++                new Class<?>[]{Connection.class},
++                (proxy, method, args) -> {
++                    Object result = invoke(delegate, method, args);
++                    if (result instanceof PreparedStatement statement
++                            && "prepareStatement".equals(method.getName())
++                            && args != null && args.length > 0
++                            && args[0] instanceof String sql
++                            && sql.stripLeading().startsWith("DELETE")) {
++                        return deleteInterleavingStatement(statement, beforeDelete);
++                    }
++                    return result;
++                });
++    }
++
++    private static PreparedStatement deleteInterleavingStatement(PreparedStatement delegate,
++                                                                 Runnable beforeDelete) {
++        return (PreparedStatement) Proxy.newProxyInstance(
++                JdbcWtableStoreTest.class.getClassLoader(),
++                new Class<?>[]{PreparedStatement.class},
++                (proxy, method, args) -> {
++                    if ("executeUpdate".equals(method.getName())) {
++                        beforeDelete.run();
++                    }
++                    return invoke(delegate, method, args);
++                });
++    }
++
++    private static Object invoke(Object target, Method method, Object[] args) throws Throwable {
++        try {
++            return method.invoke(target, args);
++        } catch (InvocationTargetException e) {
++            throw e.getCause();
++        }
++    }
++
++    // -------------------- raw JDBC helpers --------------------
++
++    private static void forceExpired(JdbcDataSource dataSource, int tableId, byte[] rowKey,
++                                     byte[] colKey) throws SQLException {
++        String sql = "UPDATE `" + TABLE + "` SET `expires_at`=?"
++                + " WHERE `space_type`=0 AND `table_id`=? AND `row_key`=? AND `col_key`=?";
++        try (Connection connection = dataSource.getConnection();
++             PreparedStatement statement = connection.prepareStatement(sql)) {
++            statement.setLong(1, System.currentTimeMillis() - 60_000L);
++            statement.setInt(2, tableId);
++            statement.setBytes(3, rowKey);
++            statement.setBytes(4, colKey);
++            statement.executeUpdate();
++        }
++    }
++
++    private static int countRows(JdbcDataSource dataSource, int tableId, byte[] rowKey, byte[] colKey)
++            throws SQLException {
++        String sql = "SELECT COUNT(*) FROM `" + TABLE + "`"
++                + " WHERE `space_type`=0 AND `table_id`=? AND `row_key`=? AND `col_key`=?";
++        try (Connection connection = dataSource.getConnection();
++             PreparedStatement statement = connection.prepareStatement(sql)) {
++            statement.setInt(1, tableId);
++            statement.setBytes(2, rowKey);
++            statement.setBytes(3, colKey);
++            try (ResultSet result = statement.executeQuery()) {
++                result.next();
++                return result.getInt(1);
++            }
++        }
++    }
++
++    private static byte[] bytes(String value) {
++        return value.getBytes(StandardCharsets.UTF_8);
++    }
++
+     private static List<String> columns(ScanReply reply) {
+         return reply.getKvs().stream()
+                 .map(item -> new String(item.getColKey(), StandardCharsets.UTF_8))

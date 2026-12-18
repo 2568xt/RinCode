@@ -9,6 +9,7 @@ interface HeaderProps {
   project: Project | null;
   sessionTitle: string;
   backendStatus: BackendStatus | null;
+  review?: React.ReactNode;
 }
 
 export function Header({
@@ -17,6 +18,7 @@ export function Header({
   project,
   sessionTitle,
   backendStatus,
+  review,
 }: HeaderProps) {
   return (
     <header className="app-header">
@@ -45,6 +47,7 @@ export function Header({
       </div>
 
       <div className="header-right">
+        {review}
         <StatusIndicator status={backendStatus} />
       </div>
     </header>

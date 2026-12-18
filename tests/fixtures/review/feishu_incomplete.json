@@ -1,0 +1,7 @@
+{
+  "model": "qwen3-4b-instruct",
+  "base_sha256": "313fd35310cba8e19ca957812ccdc11b14d15fcea01f8aa13d1ed0f749f91938",
+  "candidate_sha256": "a7b008cc811d66488a49ac9204c63df0e3905e13239df4a507eb33f1bf8ef152",
+  "patch_sha256": "05e04cf4b3f9ca695993a378b6e8a4f0d4ff12f09979f526300d3fcdfb054dea",
+  "diff": "diff --git a/rincode/channels/adapters/feishu/channel.py b/rincode/channels/adapters/feishu/channel.py\nindex 14cc4465576a6a69c993b897fd624fd4187c4111..1aa1b47817328d6c9a741f15267f4a32ec884427 100644\n--- a/rincode/channels/adapters/feishu/channel.py\n+++ b/rincode/channels/adapters/feishu/channel.py\n@@ -481,7 +481,15 @@ class FeishuChannel(ChannelBase):\n             # 此处丢弃僵尸投递，确保已停止（或已重启）的实例不会再次发布。\n             return\n         if self._loop and self._loop.is_running():\n-            asyncio.run_coroutine_threadsafe(self._on_message(data), self._loop)\n+            try:\n+                asyncio.run_coroutine_threadsafe(self._on_message(data), self._loop)\n+            except RuntimeError as e:\n+                if 'loop' in str(e) and 'is closed' in str(e):\n+                    # 主循环已关闭，安静返回\n+                    return\n+                raise\n+        # 主循环已关闭或未运行，不调度任何协程\n+        return\n \n     async def _on_message(self, data: Any) -> None:\n         try:\n"
+}

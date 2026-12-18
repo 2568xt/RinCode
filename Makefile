@@ -8,6 +8,14 @@ RINCODE_TRACING_OUTPUT ?= .rincode/evidence/tracing-overhead-current
 
 help:
 	@echo "Targets:"
+	@echo "  review-demo    Open an offline repair in an isolated desktop profile"
+	@echo "  review-replay  Replay the catalog fix and inspect it in the desktop (runs local code)"
+	@echo "  review-feishu  Compare a rejected model diff with a verified fix (runs local code)"
+	@echo "  review-check   Run the local CLI, history, stress and desktop review gates"
+	@echo "  review-stress  Exercise multiprocess admission and decisions with a stub"
+	@echo "  review-vm      Run the opt-in BoxLite tests with RINCODE_TEST_VM_IMAGE"
+	@echo "  gateway-check  Exercise admission, cancellation and busy feedback"
+	@echo "  gateway-burst  Compare the same synthetic burst with and without admission limits"
 	@echo "  install        Install Python deps, Node deps, and git hooks"
 	@echo "  install-deps   Install Python deps only (CI uses this)"
 	@echo "  format         Format Python sources"
@@ -48,6 +56,65 @@ help:
 
 install-deps:
 	uv sync --frozen --extra dev --dev
+
+.PHONY: review-demo review-replay review-feishu review-check review-core review-stress review-vm
+.PHONY: gateway-check gateway-burst
+GATEWAY_TESTS = tests/test_spine_admission.py tests/test_gateway_pressure.py
+GATEWAY_PYTHON = rincode/spine/admission.py rincode/spine/scheduler.py rincode/spine/__init__.py \
+	rincode/config/schema.py rincode/cli/_gateway_spine.py rincode/cli/gateway_commands.py \
+	scripts/stress_gateway.py $(GATEWAY_TESTS)
+GATEWAY_BURST ?= 10000
+REVIEW_TESTS = tests/test_maintenance_generation.py tests/test_maintenance_acceptance.py \
+	tests/test_review_workflow.py tests/test_review_gate.py tests/test_review_cases.py tests/test_review_vm.py \
+	tests/test_sandbox_unit.py tests/test_public_release_tree.py tests/test_token_wise_pricing.py
+REVIEW_PYTHON = rincode/maintenance benchmarks/repair_gate rincode/cli/desktop_changes.py rincode/cli/maintenance_commands.py \
+	rincode/call_efficiency/model_catalog_cache.py rincode/sandbox/_runtime.py rincode/sandbox/boxlite_executor.py \
+	rincode/channels/adapters/feishu/channel.py tests/test_channels_feishu.py \
+	scripts/prepare_review_cases.py scripts/stress_review.py scripts/check_public_tree.py tests/fixtures/review $(REVIEW_TESTS)
+REVIEW_WORKERS ?= 8
+REVIEW_ROUNDS ?= 20
+REVIEW_VERIFY_RUNS ?= 1
+
+# These gates run against a prepared dev environment, without syncing or contacting a model.
+review-demo:
+	npm --prefix ui-desktop run demo:changes
+
+review-replay:
+	npm --prefix ui-desktop run demo:changes -- --catalog --trust-local
+
+review-feishu:
+	npm --prefix ui-desktop run demo:changes -- --feishu --trust-local
+
+review-core:
+	uv run --no-sync ruff check $(REVIEW_PYTHON)
+	uv run --no-sync ruff format --check $(REVIEW_PYTHON)
+	uv run --no-sync pytest -q --strict-markers $(REVIEW_TESTS)
+
+review-stress:
+	uv run --no-sync python scripts/stress_review.py --workers $(REVIEW_WORKERS) --rounds $(REVIEW_ROUNDS) --verification-runs $(REVIEW_VERIFY_RUNS)
+
+review-vm:
+	uv run --no-sync pytest -q --strict-markers -m real_vm tests/test_review_vm.py
+
+gateway-check:
+	uv run --no-sync ruff check $(GATEWAY_PYTHON)
+	uv run --no-sync ruff format --check $(GATEWAY_PYTHON)
+	uv run --no-sync pytest -q --strict-markers $(GATEWAY_TESTS) tests/test_spine_scheduler*.py \
+		tests/test_cli_gateway*.py tests/test_cli_cron_handler.py tests/test_runtime_host_contracts.py
+
+gateway-burst:
+	uv run --no-sync python scripts/stress_gateway.py --requests $(GATEWAY_BURST) --unlimited
+	uv run --no-sync python scripts/stress_gateway.py --requests $(GATEWAY_BURST)
+
+review-check: review-core
+	uv run --no-sync pytest -q --strict-markers -m external_runtime tests/test_review_cases.py tests/test_review_gate.py
+	uv run --no-sync pytest -q --strict-markers -W error::RuntimeWarning tests/test_channels_feishu.py
+	$(MAKE) review-stress
+	npm --prefix ui-desktop run type-check
+	npm --prefix ui-desktop test
+	npm --prefix ui-desktop run test:changes
+	node ui-desktop/scripts/verify-changes.cjs --catalog
+	node ui-desktop/scripts/verify-changes.cjs --feishu
 
 install: install-deps
 	uv run pre-commit install
@@ -91,6 +158,17 @@ rincodebench:
 
 rincodebench-reproduce:
 	uv run --frozen --all-extras --exact python -m benchmarks.rincodebench.reproduce
+
+.PHONY: rincodebench-engineering-preflight rincodebench-engineering-verify
+rincodebench-engineering-preflight:
+	@test -n "$$RINCODE_ENGINEERING_OUTPUT" || (echo "RINCODE_ENGINEERING_OUTPUT must name a new evidence directory" >&2; exit 2)
+	uv run --frozen --all-extras --exact python -m benchmarks.rincodebench.engineering_campaign \
+		--mode offline --source-root . --output-root "$$RINCODE_ENGINEERING_OUTPUT"
+
+rincodebench-engineering-verify:
+	@test -n "$$RINCODE_ENGINEERING_OUTPUT" || (echo "RINCODE_ENGINEERING_OUTPUT must name an existing evidence directory" >&2; exit 2)
+	uv run --frozen --all-extras --exact python -m benchmarks.rincodebench.engineering_campaign \
+		--mode verify --output-root "$$RINCODE_ENGINEERING_OUTPUT"
 
 rincodebench-scorecard-estimate:
 	uv run --frozen --all-extras --exact python -m benchmarks.rincodebench.scorecard_campaign estimate

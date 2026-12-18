@@ -1,0 +1,14 @@
+独立验收 · 原始日志汇总
+
+旧实现 + 新回归测试
+6 tests / 2 errors
+NoSuchElementException × 2
+BUILD FAILURE
+
+修复实现 + 相关回归
+9 tests / 0 errors / 0 failures
+BUILD SUCCESS
+
+Java 21 · Maven 离线 · H2 JDBC
+1 个生产类 + 1 个测试类
+其他 3 项审计风险仍待修复

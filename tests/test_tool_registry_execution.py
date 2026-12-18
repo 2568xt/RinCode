@@ -15,6 +15,7 @@ from rincode.agent.tools import (
 )
 from rincode.agent.tools.file_search import FindTool, GrepTool
 from rincode.agent.tools.filesystem import EditFileTool, ListDirTool, ReadFileTool, WriteFileTool
+from rincode.agent.tools.tool_search import ToolCallTool, ToolSearchController
 from rincode.agent.tools.web import WebFetchTool, WebSearchTool
 
 
@@ -99,6 +100,28 @@ def test_duplicate_registration_requires_explicit_replacement() -> None:
 
     registry.register(second, replace=True)
     assert registry.get(second.name) is second
+
+
+async def test_disabled_tool_stays_denied_after_dynamic_registration_and_nested_call() -> None:
+    """disabled_tools is an execution policy, not one-time startup removal."""
+    tool = _ConcurrencyProbe()
+    registry = ToolRegistry(disabled_tools={tool.name})
+    registry.register(tool)
+    controller = ToolSearchController(registry, always_visible=set())
+    registry.register(ToolCallTool(controller))
+
+    assert registry.get(tool.name) is None
+    assert tool.name not in registry.tool_names
+    assert tool.name not in {item["function"]["name"] for item in registry.get_definitions()}
+
+    direct = await registry.execute(tool.name, {"label": "direct"})
+    nested = await registry.execute("tool_call", {"name": tool.name, "arguments": {"label": "nested"}})
+
+    assert direct.failed is True
+    assert "disabled" in direct.lower()
+    assert nested.failed is True
+    assert "not found" in nested.lower()
+    assert tool.peak == 0
 
 
 async def test_concurrency_safe_calls_overlap_and_keep_result_order() -> None:

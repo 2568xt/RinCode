@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import httpx
 import pytest
@@ -28,13 +32,19 @@ def _reset_warning_state():
     pricing._OPENROUTER_CACHE.clear()
 
 
-def _patch_openrouter(monkeypatch, handler):
+def _patch_openrouter(monkeypatch, handler, *, price_miss=True):
     """Route pricing's real OpenRouter fetch through a MockTransport.
 
     Restores the real ``_fetch_openrouter_models`` (conftest stubs it to {} so
     no test hits the network by default), then mocks the httpx transport.
     Returns a counter dict whose ``["calls"]`` tracks network hits.
     """
+    import litellm
+
+    # Set the tier-1 miss explicitly. Provider catalog upgrades can otherwise
+    # bypass every tier-2 assertion, including the disk cache and TTL checks.
+    if price_miss:
+        monkeypatch.setattr(litellm, "cost_per_token", lambda **kwargs: (0, 0))
     counter = {"calls": 0}
 
     def counting_handler(request):
@@ -81,8 +91,20 @@ def test_default_unknown_model_pricing_never_fetches_remote_catalog(monkeypatch)
     assert estimate_cost_usd("private/local-model", 100, 10) is None
 
 
-def test_fallback_pricing_used_when_litellm_misses():
+def test_litellm_price_precedes_enabled_catalog(monkeypatch):
+    import litellm
+
+    counter = _patch_openrouter(monkeypatch, lambda req: _models_response(_DEEPSEEK_MODELS), price_miss=False)
+    monkeypatch.setattr(litellm, "cost_per_token", lambda **kwargs: (0.003, 0.004))
+    assert estimate_cost_usd("openrouter/deepseek/deepseek-v4-pro", 1000, 500) == pytest.approx(0.007)
+    assert counter["calls"] == 0
+
+
+def test_fallback_pricing_used_when_litellm_misses(monkeypatch):
     """A model in our manual table should yield a finite cost even if LiteLLM lacks it."""
+    import litellm
+
+    monkeypatch.setattr(litellm, "cost_per_token", lambda **kwargs: (0, 0))
     model = next(iter(_FALLBACK_PRICING))
     p_rate, c_rate = _FALLBACK_PRICING[model]
     cost = estimate_cost_usd(model, 1000, 500)
@@ -253,11 +275,12 @@ def test_non_openrouter_model_priced_via_catalog(monkeypatch):
     """Tier 2: a bare provider model LiteLLM misses is priced off the OpenRouter
     catalog, no openrouter/ prefix required. Uses a vendor LiteLLM does not know
     so Tier 1 genuinely misses and the catalog path is exercised."""
-    _patch_openrouter(monkeypatch, lambda req: _models_response(_UNMAPPED_CATALOG))
+    counter = _patch_openrouter(monkeypatch, lambda req: _models_response(_UNMAPPED_CATALOG), price_miss=False)
 
     cost = estimate_cost_usd("fakevendor/imaginary-priced-9000", 1000, 500)
 
     assert cost == pytest.approx(1000 * 0.0000005 + 500 * 0.0000015, rel=1e-9)
+    assert counter["calls"] == 1
 
 
 def _patch_litellm_info(monkeypatch, fn):
@@ -419,3 +442,53 @@ def test_disk_write_is_atomic(monkeypatch, disk_cache):
 
     assert list(disk_cache.parent.glob("*.tmp")) == []
     json.loads(disk_cache.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        [],
+        None,
+        {"version": 1, "models": {"m": []}, "fetched_at": 1},
+        {"version": 1, "models": {}, "fetched_at": "nan"},
+        {"version": 1, "models": {}, "fetched_at": "inf"},
+        {"version": 1, "models": {}, "fetched_at": True},
+        {"version": 1, "models": {}},
+    ],
+)
+def test_invalid_catalog_envelope_degrades_to_cache_miss(disk_cache, payload):
+    disk_cache.write_text(json.dumps(payload), encoding="utf-8")
+    assert model_catalog_cache.load() is None
+
+
+def test_concurrent_cache_writers_publish_distinct_complete_files(monkeypatch, disk_cache):
+    real_replace = os.replace
+    barrier = threading.Barrier(2, timeout=5)
+    published = []
+
+    def replace_together(source, destination):
+        barrier.wait()
+        snapshot = json.loads(Path(source).read_text(encoding="utf-8"))["models"]
+        real_replace(source, destination)
+        published.append(snapshot)
+
+    monkeypatch.setattr(os, "replace", replace_together)
+    snapshots = [{"a": {"context_length": 100}}, {"b": {"context_length": 200}}]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(model_catalog_cache.save, snapshots))
+    assert sorted(published, key=tuple) == snapshots
+    assert model_catalog_cache.load()[0] in snapshots
+    assert list(disk_cache.parent.glob("*.tmp")) == []
+
+
+def test_failed_publish_preserves_prior_cache_and_cleans_scratch(monkeypatch, disk_cache):
+    before = {"m": {"context_length": 200}}
+    model_catalog_cache.save(before)
+
+    def fail_replace(*args):
+        raise OSError("simulated rename failure")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    model_catalog_cache.save({"other": {}})
+    assert model_catalog_cache.load()[0] == before
+    assert list(disk_cache.parent.glob("*.tmp")) == []

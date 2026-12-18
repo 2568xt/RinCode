@@ -259,12 +259,15 @@ class TuiOutlet:
         submission_id: str,
         turn_id: str,
         usage: dict[str, Any],
+        *,
+        status: str = "completed",
+        stop_reason: str | None = None,
     ) -> None:
-        """发送 Turn 成功终态 ``message.complete``。
+        """发送 Turn 结束事件；exhausted 明确表示预算耗尽而非任务成功。
 
         payload 保留 ``submission_id``、``turn_id`` 与 rich ``usage``。调用方必须先通过
-        render barrier，保证该 event 位于所有 token delta 之后。它表示 Turn Runtime 成功
-        终止，不证明用户已读或任务的业务目标达成。
+        render barrier，保证该 event 位于所有 token delta 之后。它表示 Turn 已终止；
+        status 区分正常结束与预算耗尽，不证明用户已读或业务目标达成。
         """
         await self._emitter.emit(
             conversation_id,
@@ -274,6 +277,7 @@ class TuiOutlet:
                     "submission_id": submission_id,
                     "turn_id": turn_id,
                     "usage": usage,
+                    **({"status": status, "stop_reason": stop_reason} if status != "completed" else {}),
                 },
             },
         )
@@ -369,7 +373,10 @@ def _make_tui_sink(
             _drop(event.conversation_id, request_key)
             if not bound:
                 return
-            await outlet.emit_complete(event.conversation_id, submission_id, turn_id, usage)
+            await outlet.emit_complete(
+                event.conversation_id, submission_id, turn_id, usage,
+                status=event.status, stop_reason=event.stop_reason,
+            )
             return
         if isinstance(event, TurnFailed):
             await _finish(event.conversation_id)

@@ -1190,3 +1190,61 @@ def test_build_executor_warns_when_backend_none(monkeypatch, tmp_path):
     finally:
         logger.remove(sink)
     assert any("no isolation" in m for m in msgs)
+
+
+@pytest.mark.parametrize(
+    ("allow_net", "expected"),
+    [
+        (True, {"mode": "enabled"}),
+        (False, {"mode": "disabled"}),
+        (["example.org"], {"mode": "enabled", "allow_net": ["example.org"]}),
+    ],
+)
+async def test_boxlite_uses_network_spec_and_read_only_volumes(tmp_path, monkeypatch, allow_net, expected):
+    import sys
+
+    from rincode.sandbox import _runtime
+
+    sdk = MagicMock()
+    runtime = MagicMock()
+    runtime.images.pull = AsyncMock()
+    runtime.create = AsyncMock(return_value=MagicMock(start=AsyncMock(), stop=AsyncMock()))
+    runtime.remove = AsyncMock()
+    monkeypatch.setitem(sys.modules, "boxlite", sdk)
+    monkeypatch.setattr(_runtime, "get_boxlite_runtime", lambda: runtime)
+    executor = BoxliteExecutor(
+        image="python:3.12",
+        workspace=tmp_path,
+        allow_net=allow_net,
+        extra_volumes=[["/public", "/reference", "ro"], ["/other", "/artifacts", "rw"]],
+    )
+    monkeypatch.setattr(executor, "_verify", AsyncMock())
+    await executor.start()
+    await executor.stop()
+    if allow_net is True:
+        runtime.images.pull.assert_not_awaited()
+    else:
+        runtime.images.pull.assert_awaited_once_with("python:3.12")
+    sdk.SimpleBox.assert_not_called()
+    sdk.NetworkSpec.assert_called_once_with(**expected)
+    kwargs = sdk.BoxOptions.call_args.kwargs
+    assert kwargs["network"] is sdk.NetworkSpec.return_value
+    assert "allow_net" not in kwargs
+    assert kwargs["volumes"] == [
+        {"host": str(tmp_path), "guest": "/workspace", "read_only": False},
+        {"host": "/public", "guest": "/reference", "read_only": True},
+        {"host": "/other", "guest": "/artifacts", "read_only": False},
+    ]
+
+
+async def test_restricted_image_pull_failure_prevents_guest_start(tmp_path, monkeypatch):
+    from rincode.sandbox import _runtime
+
+    runtime = MagicMock()
+    runtime.images.pull = AsyncMock(side_effect=RuntimeError("unavailable"))
+    runtime.create = AsyncMock()
+    monkeypatch.setattr(_runtime, "get_boxlite_runtime", lambda: runtime)
+    executor = BoxliteExecutor(image="python:3.12", workspace=tmp_path, allow_net=False)
+    with pytest.raises(SandboxInitError, match="pre-pull failed"):
+        await executor.start()
+    runtime.create.assert_not_awaited()

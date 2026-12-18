@@ -295,7 +295,11 @@ def spine_turn_ended(outcome: Any, latency_ms: float) -> dict[str, Any]:
     """
     tool_failures = int(getattr(outcome, "tool_failures", 0) or 0)
     return {
-        "spine.outcome": SPINE_COMPLETED_WITH_TOOL_FAILURE if tool_failures else SPINE_COMPLETED,
+        "spine.outcome": (
+            "exhausted" if getattr(outcome, "status", "completed") == "exhausted"
+            else SPINE_COMPLETED_WITH_TOOL_FAILURE if tool_failures else SPINE_COMPLETED
+        ),
+        "spine.stop_reason": getattr(outcome, "stop_reason", None),
         "spine.terminal_event": "TurnEnded",
         "spine.tool_calls": int(getattr(outcome, "tool_calls", 0) or 0),
         "spine.tool_failures": tool_failures,

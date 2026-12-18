@@ -104,7 +104,11 @@ def _normalize_oas_type(
     out: dict[str, Any] = {}
     if "type" in node:
         if isinstance(node["type"], list):
-            out["any"] = True
+            non_null_types = [kind for kind in node["type"] if kind != "null"]
+            if len(non_null_types) == 1:
+                out["type"] = non_null_types[0]
+            else:
+                out["any"] = True
         else:
             out["type"] = node["type"]
     if "enum" in node:

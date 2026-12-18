@@ -9,7 +9,7 @@ import pytest
 
 from rincode.agent.loop import AgentLoop
 from rincode.config import ContextConfig
-from rincode.context_engine import ContextAssembler, TurnContext
+from rincode.context_engine import AssembledPrefix, AssemblyContext, ContextAssembler, TurnContext
 from rincode.context_engine.curator import CuratorArchiveStore
 from rincode.context_engine.segments.curator import CuratorSegmentBuilder
 from rincode.memory_engine.base import TokenBudget
@@ -92,6 +92,115 @@ class CuratorScriptProvider(LLMProvider):
 
     def get_default_model(self) -> str:
         return "fake-main"
+
+
+@pytest.mark.asyncio
+async def test_curator_fast_path_rejects_oversized_required_user_before_provider_call(tmp_path: Path):
+    provider = CuratorScriptProvider()
+    builder = CuratorSegmentBuilder(
+        tmp_path,
+        ContextConfig(curator_model="fake"),
+        provider,
+        "fake",
+        1_000,
+        lambda: [],
+    )
+    ctx = AssemblyContext(
+        session_key="fast-overflow",
+        current_message="large input " * 2_000,
+        media=None,
+        channel=None,
+        chat_id=None,
+        session_messages=[],
+        budget=TokenBudget(1_000, 100, 0, 50, 850),
+        prefix=AssembledPrefix(
+            system_prefix="system",
+            user_message={"role": "user", "content": "large input " * 2_000},
+            tool_defs=[],
+        ),
+    )
+
+    from rincode.agent.request_budget import RequestBudgetExceeded
+
+    with pytest.raises(RequestBudgetExceeded, match="required request input"):
+        await builder.build(ctx)
+    assert provider.curator_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_curator_fallback_final_guard_drops_old_history_as_a_complete_block(tmp_path: Path):
+    provider = CuratorScriptProvider(curator_mode="fallback")
+    builder = CuratorSegmentBuilder(
+        tmp_path,
+        ContextConfig(curator_model="fake", fast_path_threshold=0.0),
+        provider,
+        "fake",
+        1_000,
+        lambda: [],
+    )
+    old_history = [
+        {"role": "user", "content": "protected source scan " * 2_000},
+        {"role": "assistant", "content": "scan complete"},
+    ]
+    ctx = AssemblyContext(
+        session_key="fallback-overflow",
+        current_message="continue implementation",
+        media=None,
+        channel=None,
+        chat_id=None,
+        session_messages=old_history,
+        budget=TokenBudget(1_000, 100, 0, 50, 850),
+        prefix=AssembledPrefix(
+            system_prefix="system",
+            user_message={"role": "user", "content": "continue implementation"},
+            tool_defs=[],
+        ),
+    )
+
+    segment = await builder.build(ctx)
+
+    assert segment is not None
+    assert segment.meta["path"] == "fallback"
+    assert segment.history == []
+    assert segment.meta["request_budget"]["after_prompt_tokens"] <= 900
+    assert segment.meta["request_budget"]["dropped_message_indices"] == (1, 2)
+
+
+@pytest.mark.asyncio
+async def test_curator_internal_call_uses_its_own_guard_before_provider(tmp_path: Path):
+    provider = CuratorScriptProvider(curator_mode="fallback")
+    builder = CuratorSegmentBuilder(
+        tmp_path,
+        ContextConfig(curator_model="fake", fast_path_threshold=0.0),
+        provider,
+        "fake",
+        3_000,
+        lambda: [],
+    )
+    old_history = [
+        {"role": "user", "content": "repository search output " * 2_000},
+        {"role": "assistant", "content": "analysis"},
+    ]
+    ctx = AssemblyContext(
+        session_key="curator-internal-overflow",
+        current_message="continue",
+        media=None,
+        channel=None,
+        chat_id=None,
+        session_messages=old_history,
+        budget=TokenBudget(3_000, 100, 0, 50, 2_850),
+        prefix=AssembledPrefix(
+            system_prefix="system",
+            user_message={"role": "user", "content": "continue"},
+            tool_defs=[],
+        ),
+    )
+
+    segment = await builder.build(ctx)
+
+    assert segment is not None
+    assert segment.meta["fallback_reason"] == "request_budget_exceeded"
+    assert provider.curator_calls == 0
 
 
 class ConcurrentCuratorProvider(LLMProvider):
@@ -321,12 +430,19 @@ async def test_curator_provider_error_records_category(tmp_path: Path):
 async def test_concurrent_curator_builds_keep_multimodal_prefixes_turn_local(tmp_path: Path):
     provider = ConcurrentCuratorProvider()
     config = ContextConfig(engine="curator", fast_path_threshold=0.0)
+    large_budget = TokenBudget(
+        context_length=100_000,
+        reserved_output=512,
+        reserved_tools=100,
+        reserved_system=500,
+        available_history=98_888,
+    )
     curator = CuratorSegmentBuilder(
         tmp_path,
         config,
         provider,
         "fake-main",
-        4096,
+        100_000,
         lambda: [],
         max_steps=1,
     )
@@ -340,10 +456,10 @@ async def test_concurrent_curator_builds_keep_multimodal_prefixes_turn_local(tmp
         media=[Media(path="b.png", mime="image/png", kind="image", content=b"B" * 20_000)],
     )
 
-    first = asyncio.create_task(assembler.assemble("tui:a", [], _budget(), turn=turn_a))
+    first = asyncio.create_task(assembler.assemble("tui:a", [], large_budget, turn=turn_a))
     await asyncio.wait_for(provider.first_turn_started.wait(), timeout=1)
     try:
-        second = await assembler.assemble("tui:b", [], _budget(), turn=turn_b)
+        second = await assembler.assemble("tui:b", [], large_budget, turn=turn_b)
     finally:
         provider.release_first_turn.set()
     first_result = await first

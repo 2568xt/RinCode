@@ -30,7 +30,9 @@ class _FakeProvider:
 
 def _bind_helper(provider: _FakeProvider):
     """Bind ``_llm_call_stream`` to a SimpleNamespace stand-in for ``self``."""
-    fake_self = SimpleNamespace(provider=provider)
+    fake_self = SimpleNamespace(provider=provider, model="test/model", context_window_tokens=65536)
+    fake_self._request_output_limit = AgentLoop._request_output_limit.__get__(fake_self)
+    fake_self._prepare_model_request = AgentLoop._prepare_model_request.__get__(fake_self)
     return AgentLoop._llm_call_stream.__get__(fake_self)
 
 

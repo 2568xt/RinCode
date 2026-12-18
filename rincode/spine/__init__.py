@@ -9,6 +9,7 @@ Spine 有意不是 broadcast bus，也不恢复已停用 pub/sub ``bus`` 的多�
 共享同一协议；具体 Agent 与 Channel 实现依赖 Spine，而 Spine 不反向依赖它们。
 """
 
+from rincode.spine.admission import AdmissionLimits, SchedulerOverloadedError
 from rincode.spine.events import (
     Deliverable,
     MediaOut,
@@ -32,6 +33,7 @@ from rincode.spine.scheduler import OriginPools, Scheduler, TurnHandle
 from rincode.spine.turn import BusyPolicy, Origin, TurnRequest
 
 __all__ = [
+    "AdmissionLimits",
     "BusyPolicy",
     "ChatType",
     "Deliverable",
@@ -45,6 +47,7 @@ __all__ = [
     "Reasoning",
     "RunnerEvent",
     "Scheduler",
+    "SchedulerOverloadedError",
     "Source",
     "StreamDelta",
     "Text",

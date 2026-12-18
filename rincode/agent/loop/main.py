@@ -39,6 +39,7 @@ from rincode.agent.tools.base import ToolResult
 from rincode.agent.tools.execution import ToolExecution, ToolExecutionContext, ToolInvocation
 from rincode.agent.tools.file_search import FindTool, GrepTool
 from rincode.agent.tools.filesystem import EditFileTool, ListDirTool, ReadFileTool, WriteFileTool
+from rincode.agent.tools.locate import LocateCodeTool
 from rincode.agent.tools.message import MessageTool
 from rincode.agent.tools.registry import ToolRegistry
 from rincode.agent.tools.shell import ExecTool
@@ -54,7 +55,7 @@ from rincode.session.manager import Session, SessionManager
 from rincode.spine.message import Media
 from rincode.spine.turn import Origin
 from rincode.tracing import semconv, trace
-from rincode.utils.helpers import estimate_prompt_tokens
+from rincode.utils.helpers import estimate_prompt_tokens, estimate_prompt_tokens_chain
 from rincode.utils.persisted_payload import sanitize_persisted_payload
 
 # 刻意在 ``__init__`` 和 ``_assemble_context_messages`` 内延迟导入 ``rincode.context_engine``，以打破运行时
@@ -279,6 +280,8 @@ class AgentLoop:
         jina_api_key: str | None = None,
         max_concurrent_subagents: int = 4,
         max_subagent_spawns_per_hour: int = 30,
+        subagent_max_iterations: int = 15,
+        subagent_timeout_seconds: float = 900,
         disabled_tools: list[str] | None = None,
         tool_search_config: Any = None,
         # 可选的插件 MemoryBackend。None 禁用后端回忆和存储，但保留 Session 和本地 Skill。
@@ -293,11 +296,17 @@ class AgentLoop:
         empty_recovery: RecoveryLimits | None = None,
         context_engine_factory: "ContextEngineFactory | None" = None,
         state: Path | None = None,
+        explicit_tools: tuple[Tool, ...] | None = None,
     ):
         from rincode.agent.hook import CompositeHook
         from rincode.call_efficiency import CallEfficiency
         from rincode.config.schema import ExecToolConfig
         from rincode.token_wise.registry import StrategyRegistry
+
+        # 短生命周期的封闭任务只能注册调用方显式提供的工具。空元组表示零工具。
+        self._explicit_tools = explicit_tools is not None
+        if self._explicit_tools and (plugin_tools or mcp_servers or getattr(tool_search_config, "enabled", False)):
+            raise ValueError("explicit_tools cannot be combined with plugins, MCP, or tool search")
 
         self.channels_config = channels_config
         self.provider = provider
@@ -334,13 +343,14 @@ class AgentLoop:
             skill_forge_config=skill_forge_config,
             llm_provider=self.provider,
             now_fn=now_fn,
+            start_watcher=not self._explicit_tools,
         )
         self.sessions = session_manager or SessionManager(self.state)
         # 从注册表中排除的工具名称。在默认工具注册和 MCP 连接后均应用，因此可同时限制两组。
         # 供 BCP 等需要严格工具子集的评测框架使用。
         self._disabled_tools = set(disabled_tools or [])
         self._tool_search_config = tool_search_config
-        self.tools = ToolRegistry()
+        self.tools = ToolRegistry(disabled_tools=self._disabled_tools)
 
         # Context Engine 是唯一的 ContextAssembler。在 self.tools 之后于此构建，使工厂能将
         # ``self.tools.get_definitions`` 捕获为延迟可调用对象；真正的工具注册表内容
@@ -415,10 +425,16 @@ class AgentLoop:
             owned_ids=self._owned_ids,
             max_concurrent=max_concurrent_subagents,
             max_spawns_per_hour=max_subagent_spawns_per_hour,
+            disabled_tools=self._disabled_tools,
+            max_iterations=subagent_max_iterations,
+            deadline_seconds=subagent_timeout_seconds,
+            context_window_tokens=context_window_tokens,
         )
 
-        # 执行器此处只同步构建，虚拟机在 _start_executor() 中启动。
-        self._executor: SandboxExecutor = build_executor(sandbox_config, workspace, self._owned_ids)
+        # 显式工具模式无需默认命令执行器。常规模式在 _start_executor() 中启动虚拟机。
+        self._executor: SandboxExecutor | None = (
+            None if self._explicit_tools else build_executor(sandbox_config, workspace, self._owned_ids)
+        )
         self._executor_stack: AsyncExitStack | None = None
         self._executor_started: bool = False
         self._executor_start_lock = asyncio.Lock()
@@ -464,7 +480,11 @@ class AgentLoop:
         if hooks is not None:
             self.hooks.extend(hooks)
 
-        self._register_default_tools()
+        if explicit_tools is None:
+            self._register_default_tools()
+        else:
+            for tool in explicit_tools:
+                self.tools.register(tool)
         self._apply_disabled_tools()
 
     def _apply_disabled_tools(self) -> None:
@@ -531,6 +551,8 @@ class AgentLoop:
         allowed_dir = self.workspace if self.restrict_to_workspace else None
         for cls in (ReadFileTool, WriteFileTool, EditFileTool, ListDirTool, GrepTool, FindTool):
             self.tools.register(cls(workspace=self.workspace, allowed_dir=allowed_dir))
+        if not self._disabled_tools.intersection({"read_file", "grep", "find", "list_dir", "locate_code"}):
+            self.tools.register(LocateCodeTool(self.workspace))
         self.tools.register(SkillReadTool(self.context.skills))
         self.tools.register(
             ExecTool(
@@ -840,7 +862,7 @@ class AgentLoop:
         `_executor_started` 也不会被误设为真。
         """
         async with self._executor_start_lock:
-            if self._executor_started:
+            if self._executor is None or self._executor_started:
                 return
             stack = AsyncExitStack()
             try:
@@ -1030,6 +1052,56 @@ class AgentLoop:
             .to_legacy_snapshot()
         )
 
+    def _request_output_limit(self) -> int:
+        return int(getattr(getattr(self.provider, "generation", None), "max_tokens", 4096) or 4096)
+
+    def _prepare_model_request(self, messages, tools, model):
+        """校验最终请求视图；保留完整会话，仅裁剪发往当前模型的副本。"""
+        from rincode.agent.request_budget import prepare_request_budget
+
+        resolved_model = model or self.model
+        model_window = resolve_context_window(resolved_model, allow_network=False, allow_litellm_import=False)
+        window = min(self.context_window_tokens, model_window or self.context_window_tokens)
+        # 恢复/收尾指令不替代用户任务；真实用户要求与最新控制消息都必须保留。
+        required = [
+            i for i, message in enumerate(messages)
+            if message.get("role") == "user"
+            and not message.get("_recovery_synthetic")
+            and message.get("content") != _MAX_ITER_SYNTHESIS_PROMPT
+        ][-1:]
+        with trace.span("context.request_budget") as span:
+            prepared = prepare_request_budget(
+                messages=messages,
+                tools=tools,
+                context_window_tokens=window,
+                reserved_output_tokens=self._request_output_limit(),
+                estimate_tokens=lambda m, t: estimate_prompt_tokens_chain(self.provider, resolved_model, m, t),
+                required_message_indices=required,
+            )
+            evidence = prepared.evidence
+            span.set({
+                "context.prompt_tokens_before": evidence.before_prompt_tokens,
+                "context.prompt_tokens_after": evidence.after_prompt_tokens,
+                "context.max_prompt_tokens": evidence.max_prompt_tokens,
+                "context.reserved_output_tokens": evidence.reserved_output_tokens,
+                "context.counter_source": evidence.after_source,
+                "context.tokens_estimated": True,
+                "context.dropped_messages": len(evidence.dropped_message_indices),
+                "context.trimming_actions": len(evidence.trimming_actions),
+            })
+        return prepared.messages, prepared.tools, model
+
+    async def _chat_with_budget(self, *, messages, tools, model, fallback_models=None):
+        messages, tools, model = self._prepare_model_request(messages, tools, model)
+        return await self.provider.chat_with_retry(
+            messages=messages,
+            tools=tools,
+            model=model,
+            max_tokens=self._request_output_limit(),
+            fallback_models=fallback_models,
+            request_transform=self._prepare_model_request,
+        )
+
     @trace.instrument("llm.call", extract=semconv.llm_call_stream)
     async def _llm_call_stream(
         self,
@@ -1065,10 +1137,12 @@ class AgentLoop:
         cache_policy: str | None = None
         call_record = None
 
+        messages, tools, model = self._prepare_model_request(messages, tools, model)
         async for delta in self.provider.chat_stream(
             messages=messages,
             tools=tools,
             model=model,
+            max_tokens=self._request_output_limit(),
         ):
             delta_finish_reason = getattr(delta, "finish_reason", None)
             if delta_finish_reason is not None:
@@ -1180,7 +1254,7 @@ class AgentLoop:
                     on_reasoning_delta=on_reasoning_delta,
                 )
             else:
-                response = await self.provider.chat_with_retry(
+                response = await self._chat_with_budget(
                     messages=synth_messages,
                     tools=None,
                     model=model,
@@ -1306,7 +1380,7 @@ class AgentLoop:
                     on_reasoning_delta=on_reasoning_delta,
                 )
             else:
-                response = await self.provider.chat_with_retry(
+                response = await self._chat_with_budget(
                     messages=call_messages,
                     tools=call_tools,
                     model=call_model,
@@ -1400,8 +1474,9 @@ class AgentLoop:
                 invocations: list[ToolInvocation] = []
                 for tool_call in response.tool_calls:
                     tools_used.append(tool_call.name)
-                    args_str = json.dumps(tool_call.arguments, ensure_ascii=False)
-                    logger.info("Tool call: {}({})", tool_call.name, args_str[:200])
+                    if not self._explicit_tools:
+                        args_str = json.dumps(tool_call.arguments, ensure_ascii=False)
+                        logger.info("Tool call: {}({})", tool_call.name, args_str[:200])
                     invocations.append(
                         ToolInvocation(
                             name=tool_call.name,
@@ -1441,12 +1516,13 @@ class AgentLoop:
                     result = execution.result
                     result_str = str(result)
                     preview = result_str.replace("\n", " ")[:200]
-                    logger.info(
-                        "Tool result: {} duration={}ms result={}",
-                        invocation.name,
-                        int(execution.duration_ms),
-                        preview,
-                    )
+                    if not self._explicit_tools:
+                        logger.info(
+                            "Tool result: {} duration={}ms result={}",
+                            invocation.name,
+                            int(execution.duration_ms),
+                            preview,
+                        )
                     if on_tool_event is not None:
                         nested = invocation.context.parent_call_id is not None
                         await on_tool_event(
@@ -1682,7 +1758,7 @@ class AgentLoop:
         await self.close_executor()  # 即使未配置 MCP 服务器也始终执行
 
     async def close(self) -> None:
-        """先排空后台个性化任务，再关闭 Agent runtime 资源。
+        """排空个性化与子任务，再关闭 Agent runtime 资源。
 
         `_close_lock` 让并发关闭串行化，`_closed` 使重复调用成为 no-op。首次关闭先执行
         `begin_close`，同步封住新个性化任务并取消旧任务；随后用 `gather(...,
@@ -1696,6 +1772,7 @@ class AgentLoop:
             tasks = tuple(self._personalization_tasks)
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
+            await self.subagents.close()
             await self.close_mcp()
             self._closed = True
 
@@ -1966,6 +2043,8 @@ class AgentLoop:
             origin=origin,
         )
         self._stash_recovery(key, outcome)
+        context_metadata["turn_status"] = "exhausted" if outcome.status == "interrupted" else "completed"
+        context_metadata["stop_reason"] = "max_iterations" if outcome.status == "interrupted" else None
         if outcome.status == "error":
             raise ProviderTurnError(outcome.error_category or "unknown")
 
@@ -2271,7 +2350,11 @@ class AgentLoop:
                 drain=drain,
                 context_metadata_sink=context_metadata,
             )
+        except asyncio.CancelledError:
+            await self.subagents.cancel_by_session(cid)
+            raise
         except Exception:
+            await self.subagents.cancel_by_session(cid)
             await self.close_executor()
             raise
         finally:
@@ -2307,6 +2390,8 @@ class AgentLoop:
             context_path=context_metadata.get("path"),
             context_fallback_reason=context_metadata.get("fallback_reason"),
             skill_source_failures=tuple(context_metadata.get("skill_source_failures") or ()),
+            status=context_metadata.get("turn_status", "completed"),
+            stop_reason=context_metadata.get("stop_reason"),
         )
 
 

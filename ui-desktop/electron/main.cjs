@@ -83,10 +83,11 @@ function createMainWindow() {
   const primaryHtml = path.resolve(__dirname, '..', 'index.html');
   const fallbackHtml = path.resolve(__dirname, '..', 'dist', 'index.html');
 
+  const launch = process.argv.includes('--review-inbox') ? { hash: 'review' } : {};
   if (fs.existsSync(primaryHtml)) {
-    mainWindow.loadFile(primaryHtml);
+    mainWindow.loadFile(primaryHtml, launch);
   } else if (fs.existsSync(fallbackHtml)) {
-    mainWindow.loadFile(fallbackHtml);
+    mainWindow.loadFile(fallbackHtml, launch);
   }
 
   mainWindow.on('closed', async () => {

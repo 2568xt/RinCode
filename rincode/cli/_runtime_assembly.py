@@ -164,6 +164,8 @@ def assemble_runtime(
             context_window_tokens=defaults.context_window_tokens,
             max_concurrent_subagents=defaults.max_concurrent_subagents,
             max_subagent_spawns_per_hour=defaults.max_subagent_spawns_per_hour,
+            subagent_max_iterations=defaults.subagent_max_iterations,
+            subagent_timeout_seconds=defaults.subagent_timeout_seconds,
             brave_api_key=config.tools.web.search.api_key or None,
             jina_api_key=config.tools.web.jina_api_key or None,
             web_proxy=config.tools.web.proxy or None,

@@ -265,7 +265,7 @@ const onMessageComplete = (
     const msgs: Msg[] = finalMessages.length > 0 ? finalMessages : [{ role: 'assistant', text: finalText }]
     msgs.forEach(appendMessage)
   }
-  patchUiState({ status: 'ready' })
+  patchUiState({ status: ev.payload.status === 'exhausted' ? '已达执行上限，请检查结果后继续' : 'ready' })
 }
 
 const onError = (

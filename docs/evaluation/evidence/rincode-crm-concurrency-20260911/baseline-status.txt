@@ -1,0 +1,229 @@
+ M .gitignore
+ M README.md
+ M bin/cloud_start.sh
+ M config/offline/app.properties
+ M config/offline/cloudconf.properties
+ M config/offline/scf.config
+ M config/offline/scfkey.key
+ M config/offline/wmb_key.key
+ M config/offline/wtable.properties
+ M config/offline/wtable_redis_sso.properties
+ M config/online/app.properties
+ M config/online/cloudconf.properties
+ M config/online/scfkey.key
+ M config/online/wmb_key.key
+ M config/online/wtable.properties
+ M config/online/wtable_redis_sso.properties
+ M p0-core/README.md
+ M p0-core/pom.xml
+ M pom.xml
+ M scripts/start-test-local.sh
+ M src/main/java/com/crm/agent/paw/CrmAgentPawApplication.java
+ M src/main/java/com/crm/agent/paw/auth/AuthenticationConfig.java
+ M src/main/java/com/crm/agent/paw/auth/ClientLoginUser.java
+ D src/main/java/com/crm/agent/paw/auth/CompanySsoAuthenticationFilter.java
+ D src/main/java/com/crm/agent/paw/auth/CompanySsoCurrentUserFilter.java
+ D src/main/java/com/crm/agent/paw/auth/CompanySsoPropertiesFileInitializer.java
+ D src/main/java/com/crm/agent/paw/auth/CompanySsoTicketValidationFilter.java
+ M src/main/java/com/crm/agent/paw/auth/CurrentUserContext.java
+ M src/main/java/com/crm/agent/paw/auth/CurrentUserService.java
+ D src/main/java/com/crm/agent/paw/auth/GatewayCompatibleCacheEngine.java
+ D src/main/java/com/crm/agent/paw/auth/SsoAssertionConverter.java
+ D src/main/java/com/crm/agent/paw/auth/SsoAuthenticationFilter.java
+ D src/main/java/com/crm/agent/paw/auth/SsoCorruptSessionCleanupFilter.java
+ D src/main/java/com/crm/agent/paw/auth/SsoLegacyAssertionMigrationFilter.java
+ M src/main/java/com/crm/agent/paw/auth/SsoProperties.java
+ D src/main/java/com/crm/agent/paw/auth/SsoPublicPathRequestFilter.java
+ D src/main/java/com/crm/agent/paw/auth/SsoSessionDiagnosticFilter.java
+ D src/main/java/com/crm/agent/paw/auth/SsoSessionStore.java
+ M src/main/java/com/crm/agent/paw/config/GlobalExceptionHandler.java
+ M src/main/java/com/crm/agent/paw/config/ScfClientFilter.java
+ M src/main/java/com/crm/agent/paw/config/ScfServerFilter.java
+ D src/main/java/com/crm/agent/paw/config/UsdtConfig.java
+ D src/main/java/com/crm/agent/paw/config/UsdtInterceptor.java
+ M src/main/java/com/crm/agent/paw/config/WOSConfig.java
+ M src/main/java/com/crm/agent/paw/config/WebMvcConfig.java
+ M src/main/java/com/crm/agent/paw/controller/AuthController.java
+ M src/main/java/com/crm/agent/paw/controller/ChatController.java
+ M src/main/java/com/crm/agent/paw/controller/CronJobController.java
+ M src/main/java/com/crm/agent/paw/controller/McpServerController.java
+ M src/main/java/com/crm/agent/paw/controller/ModelCallLogController.java
+ M src/main/java/com/crm/agent/paw/controller/PlatformController.java
+ M src/main/java/com/crm/agent/paw/controller/WorkspaceController.java
+ M src/main/java/com/crm/agent/paw/controller/WosController.java
+ M src/main/java/com/crm/agent/paw/controller/WtableController.java
+ M src/main/java/com/crm/agent/paw/dto/ChatScfReq.java
+ M src/main/java/com/crm/agent/paw/dto/Result.java
+ M src/main/java/com/crm/agent/paw/entity/enums/WMonitorEnum.java
+ D src/main/java/com/crm/agent/paw/example/EmbeddingServiceExample.java
+ M src/main/java/com/crm/agent/paw/example/HarnessAgentMCPlDemo.java
+ M src/main/java/com/crm/agent/paw/example/HarnessAgentRAGDemo.java
+ M src/main/java/com/crm/agent/paw/example/HarnessAgentSkillDemo.java
+ M src/main/java/com/crm/agent/paw/example/HarnessSessionDemo.java
+ M src/main/java/com/crm/agent/paw/example/HarnessSubagentDemo.java
+ M src/main/java/com/crm/agent/paw/example/McpStreamableHttpTest.java
+ M src/main/java/com/crm/agent/paw/example/QuickstartExample.java
+ M src/main/java/com/crm/agent/paw/example/ToolGroupDemo.java
+ M src/main/java/com/crm/agent/paw/model/ChatingChatModel.java
+ M src/main/java/com/crm/agent/paw/scf/ChatServiceImpl.java
+ M src/main/java/com/crm/agent/paw/scf/MessageInjectServiceImpl.java
+ M src/main/java/com/crm/agent/paw/service/AgentService.java
+ M src/main/java/com/crm/agent/paw/service/KnowledgeRetrievalService.java
+ M src/main/java/com/crm/agent/paw/service/McpServerService.java
+ M src/main/java/com/crm/agent/paw/service/ModelCallLogService.java
+ M src/main/java/com/crm/agent/paw/service/ModelService.java
+ M src/main/java/com/crm/agent/paw/service/NotifyService.java
+ M src/main/java/com/crm/agent/paw/service/SopDepartmentService.java
+ M src/main/java/com/crm/agent/paw/session/AgentBuilder.java
+ M src/main/java/com/crm/agent/paw/session/InFlightSessionRegistry.java
+ M src/main/java/com/crm/agent/paw/util/WOSUtility.java
+ M src/main/java/com/crm/agent/paw/wmb/ChatResultProducer.java
+ M src/main/java/com/crm/ai/ainative/controller/NativeBaseController.java
+ M src/main/java/com/crm/ai/ainative/dto/NativeUserContext.java
+ M src/main/java/com/crm/ai/ainative/service/MessageFeedbackService.java
+ M src/main/java/com/crm/ai/ainative/service/NativeDeptService.java
+ M src/main/java/com/crm/ai/ainative/service/NativeUserContextService.java
+ M src/main/java/com/crm/ai/ainative/service/NativeUserService.java
+ M src/main/java/com/crm/ai/ainative/service/UserMatchContextFactory.java
+ M src/main/java/com/crm/ai/ainative/service/WpmsCacheExtendService.java
+ M src/main/java/com/crm/ai/ainative/service/WpmsCacheService.java
+ M src/main/java/com/crm/ai/ainative/service/WpmsLongTimeCacheService.java
+ M src/main/java/com/crm/ai/ainative/utils/WtableClientHelper.java
+ M src/main/java/com/crm/ai/ainative/wtable/WtableAgentStateRepository.java
+ M src/main/resources/application-dev.yml
+ M src/main/resources/application-local.yml
+ M src/main/resources/application-prod.yml
+ M src/main/resources/application-sandbox.yml
+ M src/main/resources/application-test.yml
+ M src/main/resources/application.yml
+ M src/main/resources/db/t_agent_paw_agent.sql
+ M src/main/resources/db/t_agent_paw_cron_execution.sql
+ M src/main/resources/db/t_agent_paw_cron_job.sql
+ M src/main/resources/db/t_agent_paw_grayscale_rule.sql
+ M src/main/resources/db/t_agent_paw_knowledge_config.sql
+ M src/main/resources/db/t_agent_paw_mcp_server.sql
+ M src/main/resources/db/t_agent_paw_model.sql
+ M src/main/resources/db/t_agent_paw_model_call_log.sql
+ M src/main/resources/db/t_agent_paw_model_migrate_from_agent.sql
+ M src/main/resources/db/t_agent_paw_preset_scene.sql
+ M src/main/resources/db/t_agent_paw_skill.sql
+ M src/main/resources/db/t_agent_paw_skill_resource.sql
+ M src/main/resources/db/t_agent_paw_store.sql
+ M src/main/resources/db/t_agent_paw_subagent.sql
+ M src/main/resources/db/t_agent_paw_tenant.sql
+ M src/main/resources/db/t_agent_paw_tool.sql
+ D src/main/resources/sso.properties
+ M src/test/java/com/crm/agent/paw/scf/ChatServiceImplTest.java
+ M src/test/java/com/crm/agent/paw/scf/MessageInjectServiceImplTest.java
+ M src/test/java/com/crm/agent/paw/skill/CrmMysqlSkillRepositoryUsageScopeTest.java
+ M src/test/java/com/crm/ai/ainative/controller/NativeBaseControllerTest.java
+ M src/test/java/com/crm/ai/ainative/controller/NativeTenantControllerResolveTest.java
+ M src/test/java/com/crm/ai/ainative/preset/PresetSceneServiceTest.java
+ M src/test/java/com/crm/ai/ainative/service/NativeDeptServiceTest.java
+ M src/test/java/com/crm/ai/ainative/service/NativeUserServiceTest.java
+ M src/test/java/com/crm/ai/ainative/service/TenantResolveBianjianScenarioTest.java
+ D src/test/java/com/crm/ai/ainative/service/TenantResolveRealIT.java
+ M src/test/java/com/crm/ai/ainative/service/TenantResolveServiceTest.java
+ M src/test/java/com/crm/ai/ainative/service/WpmsCacheServiceTest.java
+ D src/test/java/com/crm/ai/ainative/service/WpmsDeptRealIT.java
+ D src/test/java/com/crm/ai/ainative/service/WpmsLongTimeCacheServiceRealIT.java
+ M src/test/java/com/crm/ai/ainative/service/WpmsLongTimeCacheServiceTest.java
+ D src/test/java/com/crm/ai/ainative/service/WpmsPermissionsRealIT.java
+?? compose.public.yml
+?? docs/business-agent-demo.md
+?? docs/public-dependencies.md
+?? docs/public-migration.md
+?? docs/public-storage.md
+?? docs/specs/agent-evaluation.md
+?? p0-core/src/main/java/com/crm/agent/paw/p0/CrmConcurrencyIsolationEvaluation.java
+?? p0-core/src/main/java/com/crm/agent/paw/p0/HistoricalFeedbackLookupEvaluation.java
+?? p0-core/src/main/java/com/crm/agent/paw/p0/SseLifecycleEvaluation.java
+?? p0-core/src/main/java/com/crm/agent/paw/p0/WorkOrderWorkflowEvaluation.java
+?? p0-core/src/test/java/com/crm/agent/paw/controller/
+?? p0-core/src/test/java/com/crm/agent/paw/p0/CrmConcurrencyIsolationEvaluationTest.java
+?? p0-core/src/test/java/com/crm/agent/paw/p0/HistoricalFeedbackLookupEvaluationTest.java
+?? p0-core/src/test/java/com/crm/agent/paw/p0/UsageScopeMatcherPublicEvaluationTest.java
+?? p0-core/src/test/java/com/crm/agent/paw/p0/WorkOrderWorkflowEvaluationTest.java
+?? p0-core/src/test/java/com/crm/agent/paw/p0/WorkOrderWorkflowStateTransitionTest.java
+?? p0-core/src/test/java/com/crm/agent/paw/service/HistoricalFeedbackLookupPlanTest.java
+?? p0-core/src/test/java/com/crm/agent/paw/session/
+?? public-agent-app/
+?? scripts/public/
+?? src/main/java/com/crm/agent/paw/auth/CurrentUserSecurityFilter.java
+?? src/main/java/com/crm/agent/paw/auth/LocalIdentityRepository.java
+?? src/main/java/com/crm/agent/paw/auth/LocalUserDetailsService.java
+?? src/main/java/com/crm/agent/paw/auth/LocalUserPrincipal.java
+?? src/main/java/com/crm/agent/paw/auth/LocalUserRecord.java
+?? src/main/java/com/crm/agent/paw/auth/PublicDepartment.java
+?? src/main/java/com/crm/agent/paw/auth/PublicUser.java
+?? src/main/java/com/crm/agent/paw/auth/SameOriginRequestFilter.java
+?? src/main/java/com/crm/agent/paw/controller/EvalController.java
+?? src/main/java/com/crm/agent/paw/controller/NotificationController.java
+?? src/main/java/com/crm/agent/paw/controller/PublicKnowledgeController.java
+?? src/main/java/com/crm/agent/paw/controller/SseStreamLifecycle.java
+?? src/main/java/com/crm/agent/paw/dao/EvalCaseDao.java
+?? src/main/java/com/crm/agent/paw/dao/EvalCaseResultDao.java
+?? src/main/java/com/crm/agent/paw/dao/EvalRunDao.java
+?? src/main/java/com/crm/agent/paw/dao/EvalSuiteDao.java
+?? src/main/java/com/crm/agent/paw/dto/ChatResultMsg.java
+?? src/main/java/com/crm/agent/paw/dto/ChatScfResult.java
+?? src/main/java/com/crm/agent/paw/dto/EvalCaseDTO.java
+?? src/main/java/com/crm/agent/paw/dto/EvalCaseRequest.java
+?? src/main/java/com/crm/agent/paw/dto/EvalCompareDTO.java
+?? src/main/java/com/crm/agent/paw/dto/EvalRunDTO.java
+?? src/main/java/com/crm/agent/paw/dto/EvalRunRequest.java
+?? src/main/java/com/crm/agent/paw/dto/EvalSuiteDTO.java
+?? src/main/java/com/crm/agent/paw/dto/EvalSuiteRequest.java
+?? src/main/java/com/crm/agent/paw/dto/IntentInvokeResultMsg.java
+?? src/main/java/com/crm/agent/paw/dto/LoginRequest.java
+?? src/main/java/com/crm/agent/paw/dto/MessageInjectReq.java
+?? src/main/java/com/crm/agent/paw/dto/MessageInjectRes.java
+?? src/main/java/com/crm/agent/paw/dto/NotificationRecord.java
+?? src/main/java/com/crm/agent/paw/entity/EvalCaseEntity.java
+?? src/main/java/com/crm/agent/paw/entity/EvalCaseResultEntity.java
+?? src/main/java/com/crm/agent/paw/entity/EvalRunEntity.java
+?? src/main/java/com/crm/agent/paw/entity/EvalSuiteEntity.java
+?? src/main/java/com/crm/agent/paw/entity/enums/WMonitorRegistryConfiguration.java
+?? src/main/java/com/crm/agent/paw/scf/ScfController.java
+?? src/main/java/com/crm/agent/paw/service/BrokerWorkOrderSubmissionWorkflow.java
+?? src/main/java/com/crm/agent/paw/service/EvalScoringService.java
+?? src/main/java/com/crm/agent/paw/service/EvalService.java
+?? src/main/java/com/crm/agent/paw/service/InMemoryNotificationStore.java
+?? src/main/java/com/crm/agent/paw/service/JdbcNotificationStore.java
+?? src/main/java/com/crm/agent/paw/service/NotificationStore.java
+?? src/main/java/com/crm/agent/paw/service/PublicEmbeddingClient.java
+?? src/main/java/com/crm/agent/paw/storage/
+?? src/main/java/com/crm/agent/paw/wmb/WmbRabbitConfiguration.java
+?? src/main/java/com/crm/ai/ainative/service/HistoricalFeedbackLookupPlan.java
+?? src/main/java/com/crm/ai/ainative/wtable/ErrorCode.java
+?? src/main/java/com/crm/ai/ainative/wtable/GetArg.java
+?? src/main/java/com/crm/ai/ainative/wtable/GetReply.java
+?? src/main/java/com/crm/ai/ainative/wtable/IncrReply.java
+?? src/main/java/com/crm/ai/ainative/wtable/JdbcWtableStore.java
+?? src/main/java/com/crm/ai/ainative/wtable/ScanKV.java
+?? src/main/java/com/crm/ai/ainative/wtable/ScanReply.java
+?? src/main/java/com/crm/ai/ainative/wtable/SetArg.java
+?? src/main/java/com/crm/ai/ainative/wtable/SetReply.java
+?? src/main/java/com/crm/ai/ainative/wtable/WtableException.java
+?? src/main/java/com/crm/ai/ainative/wtable/WtableStore.java
+?? src/main/resources/application-public.yml
+?? src/main/resources/db/public-identity.sql
+?? src/main/resources/db/public-schema.sql
+?? src/main/resources/db/t_agent_paw_eval.sql
+?? src/main/resources/db/t_agent_paw_eval_v2.sql
+?? src/main/resources/db/t_agent_paw_notification.sql
+?? src/main/resources/db/t_agent_paw_wtable.sql
+?? src/main/resources/static/
+?? src/test/java/com/crm/agent/paw/auth/
+?? src/test/java/com/crm/agent/paw/controller/
+?? src/test/java/com/crm/agent/paw/service/EvalScoringServiceTest.java
+?? src/test/java/com/crm/agent/paw/service/KnowledgeRetrievalServicePublicTest.java
+?? src/test/java/com/crm/agent/paw/service/McpServerServiceVisibilityTest.java
+?? src/test/java/com/crm/agent/paw/service/NotifyServiceTest.java
+?? src/test/java/com/crm/agent/paw/storage/
+?? src/test/java/com/crm/agent/paw/wmb/
+?? src/test/java/com/crm/ai/ainative/service/TenantResolveLocalIT.java
+?? src/test/java/com/crm/ai/ainative/service/WpmsDeptLocalIT.java
+?? src/test/java/com/crm/ai/ainative/service/WpmsLongTimeCacheServiceLocalIT.java
+?? src/test/java/com/crm/ai/ainative/service/WpmsPermissionsLocalIT.java
+?? src/test/java/com/crm/ai/ainative/wtable/
