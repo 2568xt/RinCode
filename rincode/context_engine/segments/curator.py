@@ -23,7 +23,9 @@ from typing import Any, Callable
 
 from loguru import logger
 
+from rincode.agent.request_budget import RequestBudgetExceeded, prepare_request_budget
 from rincode.agent.tools.registry import ToolRegistry
+from rincode.call_efficiency.pricing import resolve_context_window
 from rincode.config.rincode import ContextConfig
 from rincode.context_engine.base import AssemblyContext, Segment
 from rincode.context_engine.curator import (
@@ -45,7 +47,7 @@ from rincode.context_engine.curator import (
 from rincode.memory_engine.consolidate.consolidator import MemoryStore
 from rincode.providers.base import LLMProvider
 from rincode.tracing import semconv, trace
-from rincode.utils.helpers import build_assistant_message
+from rincode.utils.helpers import build_assistant_message, estimate_prompt_tokens_chain
 
 
 class CuratorSegmentBuilder:
@@ -144,14 +146,13 @@ class CuratorSegmentBuilder:
                 "trace_path": str(self.archive.trace_path(session_key, turn_id)),
             }
             self.archive.append_trace(session_key, turn_id, "fast_path", meta)
-            return Segment(text="", history=history, meta=meta)
+            return self._guard_final_segment(ctx, Segment(text="", history=history, meta=meta))
 
         fallback_meta: dict[str, Any] = {}
+        slow_segment: Segment | None = None
         try:
             async with asyncio.timeout(self.config.curator_timeout_seconds):
-                seg, fallback_meta = await self._slow_path(state, turn_id)
-            if seg is not None:
-                return seg
+                slow_segment, fallback_meta = await self._slow_path(state, turn_id)
         except TimeoutError:
             fallback_meta = {"fallback_reason": "timeout"}
             logger.warning("Curator slow path timed out; using deterministic fallback")
@@ -163,6 +164,8 @@ class CuratorSegmentBuilder:
             }
             logger.exception("Curator slow path failed; using deterministic fallback")
             self.archive.append_trace(session_key, turn_id, "slow_path_exception", fallback_meta)
+        if slow_segment is not None:
+            return self._guard_final_segment(ctx, slow_segment)
 
         plan = self.assembler.fallback_plan(state)
         assembled, validation = self.assembler.build(state, plan)
@@ -181,11 +184,45 @@ class CuratorSegmentBuilder:
                 "diagnostic": fallback_meta,
             },
         )
-        return Segment(
-            text=self.assembler.working_state_segment(plan.working_state_injection or None),
-            history=assembled.messages[1:-1],
-            meta=meta,
+        return self._guard_final_segment(
+            ctx,
+            Segment(
+                text=self.assembler.working_state_segment(plan.working_state_injection or None),
+                history=assembled.messages[1:-1],
+                meta=meta,
+            ),
         )
+
+    def _guard_final_segment(self, ctx: AssemblyContext, segment: Segment) -> Segment:
+        """按最终主 Agent 请求形状复核 Curator 的任一路径。
+
+        ``TokenBudget`` 中 system/tool 的预留只用于前期规划；这里重新估算实际系统前缀、
+        选中的 history、当前 user 与 tools，然后只额外预留实际输出，避免重复扣减。
+        """
+        prefix = ctx.prefix
+        if prefix is None:
+            raise RuntimeError("Curator final guard requires an assembled prefix")
+        system = prefix.system_prefix
+        if segment.text:
+            system += "\n\n---\n\n" + segment.text
+        meta = dict(segment.meta)
+        required_history = meta.pop("archive_required_history_indices", [])
+        prepared = prepare_request_budget(
+            messages=[
+                {"role": "system", "content": system},
+                *(segment.history or []),
+                prefix.user_message,
+            ],
+            tools=prefix.tool_defs,
+            context_window_tokens=ctx.budget.context_length,
+            reserved_output_tokens=ctx.budget.reserved_output,
+            required_message_indices=[index + 1 for index in required_history],
+            estimate_tokens=lambda messages, tools: estimate_prompt_tokens_chain(
+                self.provider, self.model, messages, tools
+            ),
+        )
+        meta["request_budget"] = asdict(prepared.evidence)
+        return Segment(text=segment.text, history=prepared.messages[1:-1], meta=meta)
 
     async def after_turn(
         self,
@@ -228,20 +265,49 @@ class CuratorSegmentBuilder:
             {"role": "user", "content": json.dumps(_curator_input_payload(state, self.archive), ensure_ascii=False)},
         ]
         for step in range(1, self.max_steps + 1):
+            tools = registry.get_definitions()
+            curator_window = resolve_context_window(
+                self.curator_model,
+                allow_network=False,
+                allow_litellm_import=False,
+            )
+            request_window = curator_window or self.context_window_tokens
+            try:
+                prepared = prepare_request_budget(
+                    messages=messages,
+                    tools=tools,
+                    context_window_tokens=request_window,
+                    reserved_output_tokens=2048,
+                    estimate_tokens=lambda current_messages, current_tools: estimate_prompt_tokens_chain(
+                        self.provider,
+                        self.curator_model,
+                        current_messages,
+                        current_tools,
+                    ),
+                )
+            except RequestBudgetExceeded as exc:
+                self.archive.append_trace(
+                    state.session_key,
+                    turn_id,
+                    "curator_llm_budget_rejected",
+                    {"step": step, "reason": str(exc)},
+                )
+                return None, {"fallback_reason": "request_budget_exceeded"}
             self.archive.append_trace(
                 state.session_key,
                 turn_id,
                 "curator_llm_request",
                 {
                     "step": step,
-                    "messages": _trace_messages(messages),
+                    "messages": _trace_messages(prepared.messages),
                     "tools": registry.tool_names,
+                    "request_budget": asdict(prepared.evidence),
                 },
             )
             try:
                 response = await self.provider.chat_with_retry(
-                    messages=messages,
-                    tools=registry.get_definitions(),
+                    messages=prepared.messages,
+                    tools=prepared.tools,
                     model=self.curator_model,
                     max_tokens=2048,
                     temperature=0.1,
@@ -323,6 +389,12 @@ class CuratorSegmentBuilder:
                                     "path": "slow",
                                     "trace_path": str(self.archive.trace_path(state.session_key, turn_id)),
                                     "curator_steps": step,
+                                    "included_archive_refs": validation["included_archive_refs"],
+                                    "archive_required_history_indices": [
+                                        index
+                                        for index, mid in enumerate(assembled.include_indices)
+                                        if mid in validation["archive_message_ids"]
+                                    ],
                                 },
                             ),
                             {},

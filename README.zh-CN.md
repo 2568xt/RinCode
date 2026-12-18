@@ -1,8 +1,8 @@
 ![RinCode](docs/brand/banner.svg)
 
-**在项目里读代码、改文件、运行测试。** RinCode 是通过自然语言协作的编码 Agent，提供黑白桌面界面与终端界面，让任务、工具执行和可继续的对话留在同一处。
+**RinCode 是面向开发者的编程助手。** 输入问题描述或报错日志，在本地仓库定位可能要改的文件。可以在终端或桌面端继续编辑代码、运行测试，也可以在独立副本中验证改动，审阅差异后导出 Git 补丁。
 
-[快速开始](#快速开始) · [桌面运行](#桌面运行) · [开发与验证](#开发与验证)
+[代码定位](#代码定位) · [离线体验](#离线体验) · [变更审阅指南](docs/examples/review-workflow.md) · [网关容量](docs/examples/gateway-admission.md) · [快速开始](#快速开始) · [桌面运行](#桌面运行) · [开发与验证](#开发与验证)
 
 ![RinCode 桌面：项目会话树、对话与 Markdown 表格](docs/desktop/screenshot.png)
 
@@ -22,8 +22,47 @@
 
 </details>
 
+## 代码定位
+
+安装后，在 Python 项目根目录运行 `rincode locate`。例如在本仓库定位负责取消子任务的代码，可以执行下面的命令。检索过程无需模型服务。
+
+```bash
+rincode locate "cancel_by_session 取消会话后子任务仍在运行" --limit 3
+```
+
+结果列出候选路径、匹配的函数或类及其定义行。也可以用 `rincode locate - --json` 从标准输入读取报错信息。默认 Agent 可调用 `locate_code`，同一运行实例的后续查询会复用未变化文件的索引。
+
+在 SWE-bench Verified 的 500 个问题上，前五个候选中至少包含一个实际修改文件的题数由 BM25 基线的 326 个升至 423 个。该结果只衡量文件定位。[评测方法、局限与复现步骤](benchmarks/locator/README.md)。
+
+## 验收一份 Git 修改
+
+维护者已经能复现故障时，可以把测试、允许修改的文件和验收轮数写入独立清单。运行 `rincode maintain gate` 检查同一份 Git 差异，逐轮对照旧版与新版。旧版复现不稳定、测试超时或运行期间输入有变时，输出“证据不足”。验收通过后仍需人工评审。
+
+这个命令不调用模型，也不会替你批准、提交或合并变更。仅在明确可信的项目中使用本机执行。详见[验收清单和退出码](docs/examples/review-workflow.md#多轮验收)及[历史修复与失败重试对照](benchmarks/repair_gate/README.md)。
+
+## 离线体验
+
+在 macOS 上准备好 Python 3.12、uv、Git、Node.js 22.12+ 和 npm。首次在源码根目录安装依赖后，演示可离线运行，不需要模型密钥。
+
+```bash
+uv sync --frozen --python 3.12 --extra dev --extra channel-feishu
+npm --prefix ui-desktop ci
+make review-demo
+```
+
+一个 Webhook 接收服务误把两个团队的同编号事件当成重复消息。内置脚本使用受限工具生成补丁，运行修改前后的验收，停在桌面审阅页。可以查看差异、驳回或同意导出。演示项目和状态目录独立，原项目文件保持不变。
+
+在可信的完整 Git 仓库，还可以运行两项真实代码回放。它们会在本机执行所选的源码和测试，不连接外部渠道或模型。
+
+- `make review-feishu` 对比一次未通过的 Qwen3 4B 历史补丁和通过的飞书关停修复。需安装 `channel-feishu` 扩展。桌面会展示同一套测试对两份候选的判断。
+- `make review-replay` 复现模型目录缓存的并发写冲突，查看工作区修复如何避免两个写入者争用同一临时文件。
+
+详见[维护者操作指南](docs/examples/review-workflow.md)。日常可导入候选目录或 Git 补丁，也可以明确选择 `--use-model`。本机验收需信任代码，符合约束的 Python 任务可选独立 BoxLite 虚拟机。
+
 ## 可以做什么
 
+- **控制网关积压**。前台、后台和单会话分别限制未完成请求，忙时给出可观察的拒绝反馈。用 `make gateway-burst` 离线复现[网关过载场景](docs/examples/gateway-admission.md)。
+- **审阅维护补丁**。限定可写文件，用受保护的测试先复现问题，再验证候选。批准后可导出 Git 补丁与复验回执。
 - **在真实项目中完成任务**：检索代码、编辑文件、执行命令与测试，根据工具结果继续处理；支持 Web、MCP 工具和子 Agent 协作。
 - **看清执行过程**：流式回复、可展开的思考与工具记录、随时停止生成；代码块与 Markdown 表格直接在对话中阅读。
 - **接着之前的工作**：按项目管理已发送并保存的对话，搜索标题与正文，归档后随时恢复。移除项目入口会保留本地文件与历史。
@@ -84,3 +123,5 @@ uv run python -m benchmarks.rincodebench --mode smoke
 ```
 
 RinBench 根据文件产物、工具回执和回归结果验收任务，并记录用量与耗时。评测方法见 [RinBench 文档](benchmarks/rincodebench/README.md)；桌面真实模型验证见 [桌面文档](ui-desktop/README.md#开发验证)。真实模型任务与验证会使用你配置的服务，并可能产生 API 费用。
+
+运行时可靠性、长任务连续性、上下文预算和 Coding Agent 维护评测的设计与复现方法见 [工程升级方案](docs/examples/engineering-upgrade.md)。

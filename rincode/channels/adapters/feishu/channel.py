@@ -480,8 +480,17 @@ class FeishuChannel(ChannelBase):
             # lark.ws.Client 没有 stop()：socket 可能比 stop() 活得更久并继续投递。
             # 此处丢弃僵尸投递，确保已停止（或已重启）的实例不会再次发布。
             return
-        if self._loop and self._loop.is_running():
-            asyncio.run_coroutine_threadsafe(self._on_message(data), self._loop)
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return
+        message = self._on_message(data)
+        try:
+            asyncio.run_coroutine_threadsafe(message, loop)
+        except BaseException as exc:
+            # 调度成功后协程才归主循环。检查与投递之间主循环可能已经关闭。
+            message.close()
+            if not isinstance(exc, RuntimeError) or not loop.is_closed():
+                raise
 
     async def _on_message(self, data: Any) -> None:
         try:

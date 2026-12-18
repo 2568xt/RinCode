@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import time
 from collections.abc import Callable
 from datetime import datetime
+from functools import partial
 from typing import Any
 
 import typer
@@ -85,16 +87,25 @@ def _build_gateway_channels(config) -> set[str]:
     return {name for name in _GATEWAY_IM_CHANNELS if getattr(getattr(config.channels, name, None), "enabled", False)}
 
 
-async def _health_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-    """Answer any request with a 200 ``{"status":"ok"}`` liveness body."""
+async def _health_handler(
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *, snapshot: Callable[[], dict] | None = None
+) -> None:
+    """Liveness and aggregate scheduler counters on the loopback listener."""
     try:
-        await reader.readline()
-        body = b'{"status":"ok"}'
-        writer.write(
-            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-            b"Content-Length: %d\r\nConnection: close\r\n\r\n%b" % (len(body), body)
-        )
-        await writer.drain()
+        async with asyncio.timeout(2):
+            request = (await reader.readline()).split()
+            status, body = b"200 OK", b'{"status":"ok"}'
+            if request[:2] == [b"GET", b"/health/scheduler"] and snapshot is not None:
+                body = json.dumps(snapshot(), separators=(",", ":"), sort_keys=True).encode("utf-8")
+            elif request[:2] != [b"GET", b"/health"]:
+                status, body = b"404 Not Found", b'{"status":"not_found"}'
+            writer.write(
+                b"HTTP/1.1 %b\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n"
+                b"Content-Length: %d\r\nConnection: close\r\n\r\n%b" % (status, len(body), body)
+            )
+            await writer.drain()
+    except (ConnectionError, TimeoutError, ValueError):
+        return
     finally:
         writer.close()
 
@@ -253,7 +264,8 @@ def register(app: typer.Typer) -> None:
                 # 为网关主机来源装配 Spine：cron 通过它提交，回复经逐渠道出口路由到渠道。必须在此处
                 # 正在运行的事件循环内构建，而非同步命令序言；Scheduler 构造时会固定所属循环，
                 # submit 必须来自该循环，而序言尚无事件循环。
-                from rincode.cli._gateway_spine import build_gateway
+                from rincode.cli._gateway_spine import ChannelTurnSubmitter, build_gateway
+                from rincode.spine import AdmissionLimits
 
                 gw_scheduler, gw_hub, gw_readback_texts, gw_sources, gw_teardown = build_gateway(
                     agent,
@@ -261,7 +273,13 @@ def register(app: typer.Typer) -> None:
                     user_pool=config.gateway.user_pool,
                     system_pool=config.gateway.system_pool,
                     send_max_retries=config.gateway.send_max_retries,
+                    limits=AdmissionLimits(
+                        user=config.gateway.max_user_outstanding,
+                        system=config.gateway.max_system_outstanding,
+                        conversation=config.gateway.max_conversation_outstanding,
+                    ),
                 )
+                inbound = ChannelTurnSubmitter(gw_scheduler, gw_hub)
                 cron.on_job = make_on_cron_job(
                     gw_hub,
                     submit=gw_scheduler.submit,
@@ -304,10 +322,7 @@ def register(app: typer.Typer) -> None:
                 # 渠道入站通过 spine：获准消息提交为 USER 轮次。/stop 和 /restart 是控制命令
                 # （总线排空器的职责），在此拦截而不提交为轮次，否则智能体会回复命令文本。cid 与
                 # 通道键（conversation 或 channel:chat_id）一致，也是总线路径 _handle_stop 使用的会话键。
-                from dataclasses import replace
-
                 from rincode.spine import Text
-                from rincode.spine.turn import BusyPolicy
 
                 async def _inbound_dispatch(req) -> None:
                     cmd = req.text.strip().lower()
@@ -332,19 +347,21 @@ def register(app: typer.Typer) -> None:
                         # 当前会话阻塞在 ask_user 问题上；把答案路由到代理器以解决等待中的工具，
                         # 而不是启动或注入新轮次。
                         question_broker.reply(cid, req.text)
-                    elif gw_scheduler.has_inflight(cid):
-                        # 当前会话已有轮次在运行；以 BusyPolicy.INJECT 提交，使循环在下一次迭代合并该消息，
-                        # 而不是排队新轮次。
-                        gw_scheduler.submit(replace(req, busy=BusyPolicy.INJECT))
                     else:
-                        gw_scheduler.submit(req)  # 发出后不等待，也不读回
+                        await inbound.submit(req)
 
                 for _ch in channels.channels.values():
                     _ch.intake.set_submit(_inbound_dispatch)
 
                 await cron.start()
+
+                def scheduler_snapshot():
+                    return {**gw_scheduler.admission_snapshot(), "notices_suppressed": inbound.notices_suppressed}
+
                 try:
-                    health_server = await asyncio.start_server(_health_handler, "127.0.0.1", port)
+                    health_server = await asyncio.start_server(
+                        partial(_health_handler, snapshot=scheduler_snapshot), "127.0.0.1", port, limit=4096
+                    )
                     console.print(f"[green]✓[/green] Health: http://127.0.0.1:{port}/health")
                 except OSError as exc:
                     logger.warning(

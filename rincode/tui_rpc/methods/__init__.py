@@ -107,6 +107,11 @@ def register_aligned_methods_except_system(
     register_image_methods(dispatcher)
     register_model_methods(dispatcher)
     if emitter is not None:
+        async def cancel_children(session_key: str) -> int:
+            loop = agent_loop_factory() if agent_loop_factory is not None else None
+            manager = getattr(loop, "subagents", None)
+            return await manager.cancel_by_session(session_key) if manager is not None else 0
+
         register_turn_methods(
             dispatcher,
             emitter=emitter,
@@ -115,6 +120,7 @@ def register_aligned_methods_except_system(
             turn_ids=turn_ids,
             submission_ids=submission_ids,
             build_error=build_error,
+            cancel_children=cancel_children,
         )
     if confirm_broker is not None:
         register_confirm_methods(dispatcher, confirm_broker=confirm_broker)

@@ -11,11 +11,25 @@ Instrumentation。Environment Variables 是 Explicit Overrides；否则 RinCode 
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from rincode.product import get_product_home
 
 _OFF = {"0", "false", "off", "no"}
+_SUSPENDED = ContextVar("rincode_tracing_suspended", default=False)
+
+
+@contextmanager
+def suspend() -> Iterator[None]:
+    """暂停当前任务及其子任务的内容追踪，不改变其他会话或进程配置。"""
+    token = _SUSPENDED.set(True)
+    try:
+        yield
+    finally:
+        _SUSPENDED.reset(token)
 
 
 def _config_section() -> dict:
@@ -46,6 +60,8 @@ def enabled() -> bool:
     ``RINCODE_TRACING`` Env 优先；值为 ``0/false/off/no``（Case-insensitive）时关闭，其他显式值开启。Env
     未设置时读取 ``[tracing].enabled``，Section 缺失默认 `True`。
     """
+    if _SUSPENDED.get():
+        return False
     env = os.environ.get("RINCODE_TRACING")
     if env is not None:
         return env.strip().lower() not in _OFF

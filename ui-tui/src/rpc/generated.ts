@@ -126,6 +126,8 @@ export interface MessageCompletePayload {
   submission_id: string;
   turn_id: string;
   usage: UsageSnapshot;
+  status?: 'completed' | 'exhausted';
+  stop_reason?: string | null;
 }
 /**
  * Token / cost usage reported at the end of a turn.
@@ -569,6 +571,26 @@ export interface TurnUnsubscribeResult {
 }
 /**
  * This interface was referenced by `RinCodeRpcRoot`'s JSON-Schema
+ * via the `definition` "SubagentTaskInfo".
+ */
+export interface SubagentTaskInfo {
+  task_id: string;
+  label: string;
+  status: 'queued' | 'running' | 'completed' | 'exhausted' | 'cancelled' | 'failed' | 'interrupted';
+  delivery_state: 'pending' | 'submitted' | 'delivered' | 'failed' | 'cancelled' | 'reconciliation_required';
+  requires_reconciliation: boolean;
+  result?: string | null;
+}
+/**
+ * This interface was referenced by `RinCodeRpcRoot`'s JSON-Schema
+ * via the `definition` "SessionTasksResult".
+ */
+export interface SessionTasksResult {
+  available: boolean;
+  tasks: SubagentTaskInfo[];
+}
+/**
+ * This interface was referenced by `RinCodeRpcRoot`'s JSON-Schema
  * via the `definition` "SessionListParams".
  */
 export interface SessionListParams {
@@ -809,6 +831,14 @@ export interface ClarifyRespondParams {
   request_id?: string;
   conversation_id?: string;
   answer: string;
+}
+/**
+ * This interface was referenced by `RinCodeRpcRoot`'s JSON-Schema
+ * via the `definition` "SessionTasksParams".
+ */
+export interface SessionTasksParams {
+  session_key: string;
+  limit?: number;
 }
 
 // ---------------------------------------------------------------------------

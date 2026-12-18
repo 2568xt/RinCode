@@ -30,10 +30,8 @@ class BoxliteExecutor(SandboxExecutor):
     Created，使 VM Startup Error 在 Agent Loop 开始前暴露。Executor 还跟踪 MCP Executions、Bridge
     Tasks 与 Async Cleanup Stack，Stop 时按顺序回收。
 
-    历史 ``BoxOptions.volumes`` / ``BoxOptions.env`` Contract 要求 Volumes/Env 使用 Tuple Lists；当前 BoxLite 0.8.2 接受 Volume Dicts，
-    Exec-level Env Dict 会转为 Tuples。CWD 通过当前 SDK 的 ``cwd`` 参数传入，Timeout 仍由
-    ``asyncio.wait_for`` 在 Host 侧强制。理解版本差异很重要，不能把 SimpleBox-only Kwargs 直接传给
-    Raw Box API。
+    用当前锁定的 BoxLite 0.9.5 配置 NetworkSpec 和 Volume Dict。通过 ``cwd`` 设置工作目录，
+    由 Host 侧的 ``asyncio.wait_for`` 限制执行时间。
     """
 
     WORKSPACE_MOUNT = "/workspace"
@@ -77,9 +75,7 @@ class BoxliteExecutor(SandboxExecutor):
     async def start(self) -> None:
         """创建 Working Box，并验证它可以响应命令。
 
-        Common Case ``allow_net=True`` 时直接创建 Working Box。Network Restricted 时先用 Throwaway
-        `SimpleBox` 通过 Host Unrestricted Network 拉取 Image，再按受限 Sandbox Network Policy 创建
-        真正 Box。
+        网络受限时先在宿主机准备镜像，启动来宾时即应用网络策略。
 
         Box 创建后的任意 Failure，包括 ``box.start()`` 或 `_verify`，都会先执行 Partial-start Cleanup
         再重新抛出。Caller 的 `AsyncExitStack` 在 ``__aenter__`` / `start()` 抛错时不会调用
@@ -122,34 +118,11 @@ class BoxliteExecutor(SandboxExecutor):
             logger.warning("Error during failed-start cleanup: %s", exc)
 
     async def _pull_image(self) -> None:
-        """通过 Unrestricted Networking 的 Throwaway `SimpleBox` Pre-pull OCI Image。
-
-        SimpleBox 使用与 Working Box 相同的 RinCode Runtime Home，确保 Image 进入同一 Cache；启动后执行
-        ``echo ok`` 验证拉取和最小运行能力。整个步骤受 `create_timeout` 限制，Timeout、依赖或 Platform
-        Error 会转换成含操作建议的 `SandboxInitError`。Throwaway Box 离开 Context 后自动销毁。
-        """
-        import boxlite
-
+        """只用镜像 API 填充缓存，禁止为拉取镜像额外启动联网来宾。"""
         from rincode.sandbox._runtime import get_boxlite_runtime
 
-        async def _do_pull() -> None:
-            # 使用 RinCode 的运行时，让镜像进入工作 Box 读取的同一缓存；
-            # 否则 SimpleBox 会默认使用 ~/.boxlite。
-            async with boxlite.SimpleBox(
-                image=self._image,
-                cpus=1,
-                memory_mib=256,
-                runtime=get_boxlite_runtime(),
-            ) as pull_box:
-                result = await pull_box.exec("sh", "-c", "echo ok", timeout=15)
-                if result.exit_code != 0 or result.stdout.strip() != "ok":
-                    raise SandboxInitError(
-                        f"boxlite image pre-pull check returned unexpected result "
-                        f"(exit_code={result.exit_code}, stdout={result.stdout!r})"
-                    )
-
         try:
-            await asyncio.wait_for(_do_pull(), timeout=self._create_timeout)
+            await asyncio.wait_for(get_boxlite_runtime().images.pull(self._image), timeout=self._create_timeout)
         except asyncio.TimeoutError:
             raise SandboxInitError(
                 f"Image pre-pull timed out after {self._create_timeout}s.\n"
@@ -246,29 +219,20 @@ class BoxliteExecutor(SandboxExecutor):
 
             import boxlite
 
-            # boxlite 0.8.2 中 volumes 是字典，不是元组
-            volumes = [
-                {"host": str(self._workspace), "guest": self.WORKSPACE_MOUNT, "readonly": False},
-                *[{"host": e[0], "guest": e[1], "readonly": e[2] == "ro"} for e in self._extra_volumes],
-            ]
-            # boxlite 0.8.2 中 network 是字符串字段，allow_net 是独立的列表字段；
-            # 该版本不存在 NetworkSpec
-            extra_kwargs: dict = {}
-            if self._allow_net is False:
-                extra_kwargs["network"] = "none"
-            elif isinstance(self._allow_net, list):
-                extra_kwargs["allow_net"] = self._allow_net
-            # 其余情况下 allow_net 为 True，完全开放网络，无需额外参数
+            from rincode.sandbox._runtime import get_boxlite_runtime, network_spec
 
+            volumes = [
+                {"host": str(self._workspace), "guest": self.WORKSPACE_MOUNT, "read_only": False},
+                *[{"host": e[0], "guest": e[1], "read_only": e[2] == "ro"} for e in self._extra_volumes],
+            ]
             options = boxlite.BoxOptions(
                 image=self._image,
                 cpus=self._cpus,
                 memory_mib=self._memory_mib,
                 disk_size_gb=self._disk_size_gb,
                 volumes=volumes,
-                **extra_kwargs,
+                network=network_spec(self._allow_net),
             )
-            from rincode.sandbox._runtime import get_boxlite_runtime
 
             runtime = get_boxlite_runtime()
             self._box = await runtime.create(options)
@@ -289,7 +253,7 @@ class BoxliteExecutor(SandboxExecutor):
 
                 await self._box.stop()
                 try:
-                    # Box 在 0.8.2 中没有 remove()，需通过运行时删除
+                    # 已停止的 Box 通过运行时移除
                     await get_boxlite_runtime().remove(box_id)
                 except Exception:
                     pass  # stop() 后 Box 可能已经被删除
@@ -330,7 +294,7 @@ class BoxliteExecutor(SandboxExecutor):
         effective_timeout = self._default_timeout if timeout is None else timeout
         vm_cwd = self._translate_cwd(cwd)
 
-        # boxlite 0.8.2 的 Box.exec() 可直接接收 cwd，无需注入 Shell 命令
+        # Box.exec() 可直接接收 cwd，无需注入 Shell 命令
         env_tuples = list(env.items()) if env else None
 
         execution: Any = None

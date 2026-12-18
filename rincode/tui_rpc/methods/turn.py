@@ -315,10 +315,11 @@ async def turn_cancel(
     emitter: SubscriptionEmitter | None = None,
     turn_ids: dict[int, str] | None = None,
     submission_ids: dict[int, str] | None = None,
+    cancel_children: Callable[[str], Awaitable[int]] | None = None,
 ) -> dict[str, Any]:
     """执行 ``turn.cancel``：取消 in-flight Turn，并通知 subscribers。
 
-    顺序不能改变：先查 active handle，缺失返回 ``{cancelled: False}``；再调用
+    先查 active handle；缺失时仍尝试取消本会话子任务，否则先调用
     ``handle.cancel()``；若有 emitter，执行
     ``emitter.emit(session_key, error(reason="cancelled_by_client"))`` 的等价 wire 发送。
     这是 ONLY cancelled-turn error，也是 MUST 发送的 UI 清理信号；sink 对 cancelled
@@ -336,7 +337,8 @@ async def turn_cancel(
 
     handle = _active_turns.get(parsed.session_key)
     if handle is None:
-        return {"cancelled": False}
+        count = await cancel_children(parsed.session_key) if cancel_children else 0
+        return {"cancelled": count > 0}
     request_key = _active_request_keys.get(parsed.session_key)
 
     handle.cancel()
@@ -364,6 +366,8 @@ async def turn_cancel(
     # 返回前排空，确保 sink 已释放活动 Turn 槽位。
     # handle.result() 在取消时返回 None，不抛异常。
     await handle.result()
+    if cancel_children is not None:
+        await cancel_children(parsed.session_key)
     clear_active(parsed.session_key, request_key)
     if request_key is not None:
         if turn_ids is not None:
@@ -388,6 +392,7 @@ def register_turn_methods(
     turn_ids: dict[int, str] | None = None,
     submission_ids: dict[int, str] | None = None,
     build_error: RpcError | None = None,
+    cancel_children: Callable[[str], Awaitable[int]] | None = None,
 ) -> None:
     """在 Dispatcher 注册 ``turn.{send,subscribe,unsubscribe,cancel}``。
 
@@ -422,6 +427,7 @@ def register_turn_methods(
             emitter=emitter,
             turn_ids=turn_ids,
             submission_ids=submission_ids,
+            cancel_children=cancel_children,
         )
 
     dispatcher.register("turn.send", _send)

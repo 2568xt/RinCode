@@ -8,7 +8,7 @@ Lane Worker 独占 TurnStarted、TurnFailed、TurnEnded 三类 lifecycle event�
 
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from rincode.spine.message import Media, Source
 
@@ -82,6 +82,8 @@ class TurnEnded:
     conversation_id: str | None = None
     tool_calls: int = 0
     tool_failures: int = 0
+    status: Literal["completed", "exhausted"] = "completed"
+    stop_reason: str | None = None
 
 
 # 可投递 event 由 runner 发出，并路由到 Outlet。

@@ -165,6 +165,8 @@ class MessageCompletePayload(_Strict):
     submission_id: str
     turn_id: str
     usage: UsageSnapshot
+    status: Literal["completed", "exhausted"] = "completed"
+    stop_reason: str | None = None
 
 
 class MessageCompleteEvent(_Strict):
@@ -402,6 +404,25 @@ class SessionBranchResult(_Strict):
     session_id: str | None = None
     title: str | None = None
     message_count: int | None = None
+
+
+class SubagentTaskInfo(_Strict):
+    task_id: str
+    label: str
+    status: Literal["queued", "running", "completed", "exhausted", "cancelled", "failed", "interrupted"]
+    delivery_state: Literal["pending", "submitted", "delivered", "failed", "cancelled", "reconciliation_required"]
+    requires_reconciliation: bool
+    result: str | None = None
+
+
+class SessionTasksParams(_Strict):
+    session_key: str
+    limit: int = Field(default=100, ge=1, le=100)
+
+
+class SessionTasksResult(_Strict):
+    available: bool
+    tasks: list[SubagentTaskInfo]
 
 
 # ---------------------------------------------------------------------------
@@ -647,6 +668,7 @@ class ClarifyRespondResult(_Strict):
 # ---------------------------------------------------------------------------
 
 METHOD_MODELS: dict[str, tuple[type[BaseModel], type[BaseModel]]] = {
+    "session.tasks": (SessionTasksParams, SessionTasksResult),
     # session.* 方法
     "session.list": (SessionListParams, SessionListResult),
     "session.create": (SessionCreateParams, SessionCreateResult),

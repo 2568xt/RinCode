@@ -770,6 +770,35 @@
         }
       },
       "errors": []
+    },
+    {
+      "name": "session.tasks",
+      "summary": "List persisted delegated task states for one session; never resumes side effects.",
+      "params": [
+        {
+          "name": "session_key",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "limit",
+          "required": false,
+          "schema": {
+            "default": 100,
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SessionTasksResult"
+        }
+      }
     }
   ],
   "components": {
@@ -978,6 +1007,21 @@
           },
           "usage": {
             "$ref": "#/components/schemas/UsageSnapshot"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "completed",
+              "exhausted"
+            ],
+            "default": "completed"
+          },
+          "stop_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
           }
         },
         "required": [
@@ -1894,6 +1938,77 @@
           "prompt_tokens",
           "completion_tokens",
           "total_tokens"
+        ],
+        "type": "object"
+      },
+      "SubagentTaskInfo": {
+        "additionalProperties": false,
+        "properties": {
+          "task_id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "queued",
+              "running",
+              "completed",
+              "exhausted",
+              "cancelled",
+              "failed",
+              "interrupted"
+            ],
+            "type": "string"
+          },
+          "delivery_state": {
+            "enum": [
+              "pending",
+              "submitted",
+              "delivered",
+              "failed",
+              "cancelled",
+              "reconciliation_required"
+            ],
+            "type": "string"
+          },
+          "requires_reconciliation": {
+            "type": "boolean"
+          },
+          "result": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "task_id",
+          "label",
+          "status",
+          "delivery_state",
+          "requires_reconciliation"
+        ],
+        "type": "object"
+      },
+      "SessionTasksResult": {
+        "additionalProperties": false,
+        "properties": {
+          "available": {
+            "type": "boolean"
+          },
+          "tasks": {
+            "items": {
+              "$ref": "#/components/schemas/SubagentTaskInfo"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "available",
+          "tasks"
         ],
         "type": "object"
       }

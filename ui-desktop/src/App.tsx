@@ -13,6 +13,7 @@ import { ModelPicker } from './components/ModelPicker';
 import { useModels } from './hooks/useModels';
 import { useProjectHistory } from './hooks/useProjectHistory';
 import { ConversationLibrary } from './components/ConversationLibrary';
+import { ChangeReview } from './components/ChangeReview';
 import { XIcon } from './icons';
 import { formatTruncated } from './utils/format';
 import type { ChatMessage, Project } from './types';
@@ -313,6 +314,8 @@ export function App() {
           project={activeProject}
           sessionTitle={sessionTitle}
           backendStatus={backendStatus}
+          review={activeProject && backendStatus?.state === 'ready' &&
+            <ChangeReview key={activeProject.id} project={activeProject} rpc={rpc} disabled={isBusy} />}
         />
 
         {/* Global Error Banner */}

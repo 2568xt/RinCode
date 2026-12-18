@@ -87,6 +87,8 @@ def load_task_manifest(path: Path) -> MaintenanceTask:
         raise MaintenanceConfigError(f"could not read manifest {manifest_path}: {exc}") from exc
     if not isinstance(raw, dict):
         raise MaintenanceConfigError("manifest must be a JSON object")
+    if raw.get("vm_image"):
+        raise MaintenanceConfigError("VM manifests require maintain propose and verify --vm-image")
     required = {"workspace", "command", "allowed_paths", "protected_paths"}
     missing = sorted(required - set(raw))
     if missing:
@@ -197,21 +199,25 @@ def accept_maintenance_task(task: MaintenanceTask, candidate: Path) -> dict[str,
                 return _with_workspace_check(base, workspace, before)
             baseline = _run_command(baseline_root, task.command, task.timeout_seconds)
             base["baseline"] = baseline
-            if baseline["status"] != "failed":
-                base["reason"] = "baseline_did_not_fail"
+            if reason := baseline_rejection(baseline):
+                base["reason"] = reason
                 return _with_workspace_check(base, workspace, before)
             candidate_result = _run_command(candidate_copy, task.command, task.timeout_seconds)
             base["candidate_result"] = candidate_result
-            if candidate_result["status"] == "timeout":
-                base["reason"] = "candidate_timeout"
-            elif candidate_result["status"] != "passed":
-                base["reason"] = "candidate_did_not_pass"
+            if reason := candidate_rejection(candidate_result):
+                base["reason"] = reason
             else:
-                base["accepted"] = True
                 base["reason"] = "baseline_failed_candidate_passed"
     except OSError as exc:
-        base["reason"] = "execution_setup_failed"
+        # TemporaryDirectory can also fail on exit. Never publish a passing
+        # verdict before cleanup, or replace a more specific test failure.
+        if base["reason"] == "baseline_failed_candidate_passed":
+            base["reason"] = "execution_cleanup_failed"
+        elif base["reason"] == "not_evaluated":
+            base["reason"] = "execution_setup_failed"
         base["execution_error"] = str(exc)
+    else:
+        base["accepted"] = base["reason"] == "baseline_failed_candidate_passed"
 
     final = _with_workspace_check(base, workspace, before)
     if final["workspace_unchanged"] is False:
@@ -338,10 +344,39 @@ def _copy_tree(source: Path, target: Path) -> None:
     )
 
 
-def _run_command(root: Path, command: tuple[str, ...], timeout_seconds: float) -> dict[str, Any]:
+def baseline_rejection(result: dict[str, Any], expected_exit: int | None = None, marker: str = "") -> str:
+    if result["status"] != "failed":
+        return "baseline_did_not_fail"
+    if expected_exit is not None and result["exit_code"] != expected_exit:
+        return "baseline_unexpected_exit"
+    if marker and not result.get("marker_found", False):
+        return "baseline_marker_missing"
+    return ""
+
+
+def candidate_rejection(result: dict[str, Any], marker: str = "") -> str:
+    if result["status"] == "timeout":
+        return "candidate_timeout"
+    if result["status"] != "passed":
+        return "candidate_did_not_pass"
+    if marker and not result.get("marker_found", False):
+        return "candidate_marker_missing"
+    return ""
+
+
+def _run_command(
+    root: Path,
+    command: tuple[str, ...],
+    timeout_seconds: float,
+    *,
+    env: dict[str, str] | None = None,
+    marker: str = "",
+) -> dict[str, Any]:
     started = time.monotonic()
     kwargs: dict[str, Any] = {
         "cwd": root,
+        "env": env,
+        "stdin": subprocess.DEVNULL,
     }
     if os.name == "posix":
         kwargs["start_new_session"] = True
@@ -356,7 +391,7 @@ def _run_command(root: Path, command: tuple[str, ...], timeout_seconds: float) -
         try:
             process.communicate(timeout=timeout_seconds)
             group_terminated = _kill_process_group(process)
-            return _command_result(
+            result = _command_result(
                 "passed" if process.returncode == 0 else "failed",
                 process.returncode,
                 False,
@@ -366,6 +401,9 @@ def _run_command(root: Path, command: tuple[str, ...], timeout_seconds: float) -
                 _read_tail(stdout_file),
                 _read_tail(stderr_file),
             )
+            if marker:
+                result["marker_found"] = any(_contains_marker(stream, marker) for stream in (stdout_file, stderr_file))
+            return result
         except subprocess.TimeoutExpired:
             group_terminated = _kill_process_group(process)
             try:
@@ -383,6 +421,10 @@ def _run_command(root: Path, command: tuple[str, ...], timeout_seconds: float) -
                 _read_tail(stdout_file),
                 _read_tail(stderr_file),
             )
+        except BaseException:
+            _kill_process_group(process)
+            process.wait()
+            raise
 
 
 def _kill_process_group(process: subprocess.Popen[str]) -> bool:
@@ -395,6 +437,20 @@ def _kill_process_group(process: subprocess.Popen[str]) -> bool:
     elif process.poll() is None:
         process.kill()
         return True
+    return False
+
+
+def _contains_marker(stream: Any, marker: str) -> bool:
+    # The diagnostic tail is deliberately short. A valid marker can occur anywhere,
+    # including across read boundaries, without retaining the whole log in memory.
+    needle = marker.encode()
+    stream.seek(0)
+    pending = b""
+    while chunk := stream.read(65536):
+        pending += chunk
+        if needle in pending:
+            return True
+        pending = pending[-len(needle) :]
     return False
 
 

@@ -241,6 +241,9 @@ export function useTurn({
           });
         } else if (eventType === 'message.complete') {
           setIsTurnRunning(false);
+          if (payload.status === 'exhausted') {
+            setTurnError('已达执行上限，请检查已完成的修改后继续。');
+          }
           const finalAssistantText = payload.text || lastAssistantAccumulatedRef.current;
           setMessages((prev) => {
             const list = [...prev];

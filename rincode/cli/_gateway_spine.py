@@ -8,14 +8,18 @@ spine never imports cli; cli imports spine.
 
 from __future__ import annotations
 
+import asyncio
+import time
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from loguru import logger
 
 from rincode.agent.spine_runner import AgentTurnRunner
 from rincode.channels.outlet import ChannelOutletAdapter
-from rincode.spine import OriginPools, Scheduler
+from rincode.spine import AdmissionLimits, BusyPolicy, OriginPools, Scheduler, SchedulerOverloadedError
 from rincode.spine.delivery import DeliveryHub
 from rincode.spine.events import Text, TurnEnded, TurnFailed, TurnStarted
 from rincode.spine.message import Source
@@ -34,6 +38,43 @@ _TURN_FAILED_REPLY = "Sorry, I encountered an error."
 
 def _cid(req: TurnRequest) -> str:
     return req.conversation or f"{req.source.channel}:{req.source.chat_id}"
+
+
+class ChannelTurnSubmitter:
+    """Keep overload feedback bounded, even if an outbound channel is stalled."""
+
+    def __init__(self, scheduler: Scheduler, hub: DeliveryHub):
+        self._scheduler = scheduler
+        self._hub = hub
+        self._recent: deque[tuple[float, str]] = deque()
+        self.notices_suppressed = 0
+
+    async def submit(self, req: TurnRequest) -> None:
+        cid = _cid(req)
+        if self._scheduler.has_inflight(cid):
+            req = replace(req, busy=BusyPolicy.INJECT)
+        try:
+            self._scheduler.submit(req)
+        except SchedulerOverloadedError:
+            now = time.monotonic()
+            # At most one notice per conversation and eight overall per five
+            # seconds. Never turn a burst of rejections into an unbounded send queue.
+            while self._recent and self._recent[0][0] <= now - 5:
+                self._recent.popleft()
+            if len(self._recent) >= 8 or any(key == cid for _, key in self._recent):
+                self.notices_suppressed += 1
+                return
+            self._recent.append((now, cid))
+            try:
+                async with asyncio.timeout(0.25):
+                    await self._hub.dispatch(
+                        Text(
+                            content="当前请求过多，本条消息未进入队列。请稍后重试，或发送 /stop 取消当前任务。",
+                            source=req.source,
+                        )
+                    )
+            except TimeoutError:
+                self.notices_suppressed += 1
 
 
 # 提交方会读回轮次回复并显式投递的来源。只有 cron 的多目标投递需要这样做；渠道用户回复
@@ -118,6 +159,7 @@ def build_gateway(
     user_pool: int = 4,
     system_pool: int = 2,
     send_max_retries: int = 3,
+    limits: AdmissionLimits = AdmissionLimits(),
 ) -> tuple[Scheduler, DeliveryHub, dict[str, str], dict[str, Source], Callable[[], Awaitable[None]]]:
     """Wire the gateway's spine pieces: a hub with a ChannelOutletAdapter per
     channel (so a reply reaches its target channel), and a Scheduler whose runner
@@ -146,6 +188,7 @@ def build_gateway(
         GatewayTurnRunner(agent_loop, readback_texts, sources),
         OriginPools(user=user_pool, system=system_pool),
         _make_gateway_sink(hub, agent_loop, sources),
+        limits=limits,
     )
 
     async def teardown() -> None:

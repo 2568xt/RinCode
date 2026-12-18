@@ -9,6 +9,7 @@ group. The actual implementations live in per-feature modules:
     - ``evolve``   → ``rincode/cli/evolve_commands.py``
     - ``maintain`` → ``rincode/cli/maintenance_commands.py``
     - ``gateway``  → ``rincode/cli/gateway_commands.py``
+    - ``locate``   → ``rincode/cli/locate_commands.py``
     - ``onboard``  → ``rincode/cli/onboard_commands.py``
     - ``status``   → ``rincode/cli/status_commands.py``
 
@@ -97,6 +98,7 @@ from rincode.cli import (
     doctor_commands,
     evolve_commands,
     gateway_commands,
+    locate_commands,
     maintenance_commands,
     onboard_commands,
     plugin_commands,
@@ -106,6 +108,7 @@ from rincode.cli import (
 
 onboard_commands.register(app)
 gateway_commands.register(app)
+locate_commands.register(app)
 agent_commands.register(app)
 status_commands.register(app)
 doctor_commands.register(app)

@@ -1,0 +1,13 @@
+{
+  "snapshot": "/var/folders/1w/xztx57j56qb3ylxygxr8tw2h0000gn/T/crm-rincode-original-3fvjhbrj",
+  "command": [
+    "mvn",
+    "-o",
+    "-B",
+    "-ntp",
+    "-DskipTests=false",
+    "-Dtest=JdbcWtableStore*Test",
+    "test"
+  ],
+  "exitCode": 1
+}

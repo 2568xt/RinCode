@@ -694,20 +694,31 @@ async def session_export(
     return {"exported": True, "path": str(written)}
 
 
+async def session_tasks(params: dict, *, agent_loop_factory: "AgentLoopFactory | None" = None) -> dict:
+    """按会话读取委派任务证据；中断任务需要核对，查询不会重新执行工具。"""
+    from rincode.tui_rpc.models import SessionTasksParams, SessionTasksResult
+
+    parsed = SessionTasksParams.model_validate(params)
+    agent_loop = _safe_invoke_factory(agent_loop_factory)
+    manager = getattr(agent_loop, "subagents", None)
+    tasks = manager.list_tasks(session_key=parsed.session_key, limit=parsed.limit) if manager else []
+    return SessionTasksResult(available=manager is not None, tasks=tasks).model_dump()
+
+
 def register_session_methods(
     dispatcher: "Dispatcher",
     *,
     agent_loop_factory: "AgentLoopFactory | None" = None,
     confirm_broker: "ConfirmBroker | None" = None,
 ) -> None:
-    """在 Dispatcher 上注册 11 个 ``session.*`` handler。
+    """在 Dispatcher 上注册会话与委派任务查询 handler。
 
     该实现镜像 :func:`rincode.tui_rpc.methods.turn.register_turn_methods`：用单参数 closure
     包装 module-level handler，预绑定 ``agent_loop_factory`` 与删除流程使用的
     ``confirm_broker``，从而满足 Dispatcher 的 ``params -> dict`` contract。
 
     注册包括 create、close、resume、list、delete、most_recent、title、clear、undo、branch
-    与 export。函数不创建或加载 Session；重复注册由 Dispatcher 抛出 ``ValueError``。
+    与 export、tasks。函数不创建或加载 Session；重复注册由 Dispatcher 抛出 ``ValueError``。
     """
 
     async def _create(params: dict) -> dict:
@@ -747,6 +758,9 @@ def register_session_methods(
     async def _export(params: dict) -> dict:
         return await session_export(params, agent_loop_factory=agent_loop_factory)
 
+    async def _tasks(params: dict) -> dict:
+        return await session_tasks(params, agent_loop_factory=agent_loop_factory)
+
     dispatcher.register("session.create", _create)
     dispatcher.register("session.close", _close)
     dispatcher.register("session.resume", _resume)
@@ -758,6 +772,7 @@ def register_session_methods(
     dispatcher.register("session.undo", _undo)
     dispatcher.register("session.branch", _branch)
     dispatcher.register("session.export", _export)
+    dispatcher.register("session.tasks", _tasks)
 
 
 __all__ = [
@@ -773,5 +788,6 @@ __all__ = [
     "session_undo",
     "session_branch",
     "session_export",
+    "session_tasks",
     "register_session_methods",
 ]

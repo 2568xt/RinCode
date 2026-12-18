@@ -13,8 +13,11 @@ Tier 与真实 Fetch 都由 Caller 管理，参见 ``pricing._fetch_openrouter_m
 from __future__ import annotations
 
 import json
+import math
 import os
+import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
 
 from loguru import logger
@@ -45,8 +48,8 @@ def load() -> tuple[dict[str, dict], float] | None:
     """从磁盘返回 ``(models, fetched_at)``，无法使用时返回 `None`。
 
     Missing、Unparseable、Malformed 或 Wrong-version File 都视为 Cache Miss；读取缓存绝不能把异常
-    传播进 Cost Path。成功返回前会验证 Version、Models 必须是 Dict、Fetched Timestamp 必须可转成
-    Float，但不深度校验每个模型字段，具体定价解析仍由上层负责。
+    传播进 Cost Path。目录和模型条目必须是对象，时间戳必须是有限非负数。
+    具体定价字段仍由上层解析。
     """
     try:
         path = cache_path()
@@ -55,14 +58,19 @@ def load() -> tuple[dict[str, dict], float] | None:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return None
-    if raw.get("version") != CACHE_VERSION:
+    if not isinstance(raw, dict) or type(raw.get("version")) is not int or raw["version"] != CACHE_VERSION:
         return None
     models = raw.get("models")
-    if not isinstance(models, dict):
+    if not isinstance(models, dict) or not all(isinstance(entry, dict) for entry in models.values()):
+        return None
+    timestamp = raw.get("fetched_at")
+    if isinstance(timestamp, bool):
         return None
     try:
-        fetched_at = float(raw.get("fetched_at", 0.0))
-    except (TypeError, ValueError):
+        fetched_at = float(timestamp)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(fetched_at) or fetched_at < 0:
         return None
     return models, fetched_at
 
@@ -71,9 +79,10 @@ def save(models: dict[str, dict]) -> None:
     """以 Temp File + ``os.replace`` 原子持久化 Catalog，采用 Best-effort 语义。
 
     Temp File 位于目标的 Same Directory，因而同一 Filesystem 上 Rename 具有 POSIX-atomic 保证；
-    文件名带 PID，避免 Racing Writers 互相覆盖临时文件。Lost Rename Race 最多导致额外一次 Fetch，
-    不会丢失唯一数据。目录创建、序列化或替换失败时仅记录 Debug 并跳过，定价主路径不会因此失败。
+    每次写入独占临时文件，同一进程内的多个线程也不会共享中间结果。最后一次成功替换生效。
+    写入或替换失败时保留旧缓存，尽量清理本次写入的临时文件。
     """
+    tmp: Path | None = None
     try:
         path = cache_path()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -82,8 +91,16 @@ def save(models: dict[str, dict]) -> None:
             "fetched_at": time.time(),
             "models": models,
         }
-        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=f"{path.name}.", suffix=".tmp", delete=False
+        ) as stream:
+            tmp = Path(stream.name)
+            json.dump(payload, stream, ensure_ascii=False, allow_nan=False)
         os.replace(tmp, path)
+        tmp = None
     except Exception as exc:
         logger.debug("model_catalog_cache: failed to persist disk cache ({}), skipping", exc)
+    finally:
+        if tmp is not None:
+            with suppress(OSError):
+                tmp.unlink()

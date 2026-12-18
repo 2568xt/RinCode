@@ -31,6 +31,8 @@ def _runtime_configs(tmp_path):
         context_window_tokens=98_304,
         max_concurrent_subagents=3,
         max_subagent_spawns_per_hour=12,
+        subagent_max_iterations=9,
+        subagent_timeout_seconds=120,
         enable_personalization=True,
     )
     tools = SimpleNamespace(
@@ -155,6 +157,8 @@ def test_runtime_assembly_preserves_config_and_plugin_parity(
         "context_window_tokens": 98_304,
         "max_concurrent_subagents": 3,
         "max_subagent_spawns_per_hour": 12,
+        "subagent_max_iterations": 9,
+        "subagent_timeout_seconds": 120,
         "brave_api_key": "brave-key",
         "jina_api_key": "jina-key",
         "web_proxy": "http://proxy.test",

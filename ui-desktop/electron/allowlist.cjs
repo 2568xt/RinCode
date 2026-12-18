@@ -12,6 +12,7 @@ const RPC_METHOD_ALLOWLIST = new Set([
   'system.hello', 'system.ping', 'system.version',
   'confirm.respond', 'clarify.respond',
   'desktop.model.options', 'desktop.model.select',
+  'desktop.changes.list', 'desktop.changes.get', 'desktop.changes.decide', 'desktop.changes.export',
 ]);
 
 /**

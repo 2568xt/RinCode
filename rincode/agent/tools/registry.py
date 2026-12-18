@@ -42,11 +42,20 @@ class ToolRegistry:
     DEFAULT_TOOL_TIMEOUT_S = 300.0
     DEFAULT_MAX_PARALLEL = 4
 
-    def __init__(self, *, max_parallel: int = DEFAULT_MAX_PARALLEL):
+    def __init__(
+        self,
+        *,
+        max_parallel: int = DEFAULT_MAX_PARALLEL,
+        disabled_tools: Iterable[str] = (),
+    ):
         if max_parallel < 1:
             raise ValueError("max_parallel must be positive")
         self._tools: dict[str, Tool] = {}
         self._max_parallel = max_parallel
+        # 保留被禁用的实现以兼容动态注册/插件加载，但所有公开目录和执行路径都必须
+        # 使用同一集合拒绝它。不能仅在构建 AgentLoop 时 unregister，否则后续注册的
+        # MCP/Plugin 或 tool_call 嵌套调用会重新绕过授权。
+        self._disabled_tools = frozenset(disabled_tools)
 
     def register(self, tool: Tool, *, replace: bool = False) -> None:
         """按稳定名称注册一个 Tool，并显式控制同名覆盖。
@@ -73,6 +82,8 @@ class ToolRegistry:
         调用方可据此做类型特定接线，例如设置 MessageTool Context；返回的是注册表持有的原
         实例而非副本。查询不执行 Tool，也不改变注册顺序。
         """
+        if name in self._disabled_tools:
+            return None
         return self._tools.get(name)
 
     def has(self, name: str) -> bool:
@@ -81,7 +92,7 @@ class ToolRegistry:
         结果只反映目录存在性，不代表 Tool 对本轮可见、参数有效或外部依赖健康；Tool Search
         与 disabled 策略可能在更高层继续缩小模型可见集合。
         """
-        return name in self._tools
+        return name not in self._disabled_tools and name in self._tools
 
     def get_definitions(self) -> list[dict[str, Any]]:
         """按注册顺序返回全部 Tool 的 OpenAI function definitions。
@@ -90,7 +101,11 @@ class ToolRegistry:
         请求与 Token 预算；它只描述能力，不包含 Tool 实例或执行 Context，也不应用额外搜索
         策略过滤。
         """
-        return [tool.to_schema() for tool in self._tools.values()]
+        return [
+            tool.to_schema()
+            for name, tool in self._tools.items()
+            if name not in self._disabled_tools
+        ]
 
     @trace.instrument("tool.call", extract=semconv.tool_call)
     async def execute(
@@ -119,6 +134,8 @@ class ToolRegistry:
             arguments=params,
             context=context or ToolExecutionContext(call_id=call_id),
         )
+        if name in self._disabled_tools:
+            return ToolResult(f"Error: Tool '{name}' is disabled by policy.", failed=True)
         tool = self._tools.get(name)
         if not tool:
             return ToolResult(
@@ -204,11 +221,11 @@ class ToolRegistry:
 
     def _is_concurrency_safe(self, invocation: ToolInvocation) -> bool:
         resolved = self._resolve_invocation(invocation)
-        tool = self._tools.get(resolved.name)
+        tool = self.get(resolved.name)
         return bool(tool is not None and tool.capability.effect is ToolEffect.READ and tool.capability.concurrency_safe)
 
     def _resolve_invocation(self, invocation: ToolInvocation) -> ToolInvocation:
-        tool = self._tools.get(invocation.name)
+        tool = self.get(invocation.name)
         if tool is None:
             return invocation
         return tool.resolve_invocation(invocation)
@@ -252,10 +269,10 @@ class ToolRegistry:
         返回新 list，调用方修改它不会影响 Registry；顺序与 `get_definitions` 一致，可用于未知
         Tool 错误提示和 Curator trace。列表不表示模型经 Tool Search 后的实际可见子集。
         """
-        return list(self._tools.keys())
+        return [name for name in self._tools if name not in self._disabled_tools]
 
     def __len__(self) -> int:
         return len(self._tools)
 
     def __contains__(self, name: str) -> bool:
-        return name in self._tools
+        return self.has(name)

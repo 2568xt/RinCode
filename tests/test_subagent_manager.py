@@ -10,13 +10,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
 
 from rincode.agent.subagent import manager as manager_mod
 from rincode.agent.subagent.manager import SubagentManager, SubagentOutcome, SubagentStatus
+from rincode.agent.subagent.task_store import SubagentTaskStore
 from rincode.agent.tools.registry import ToolRegistry
 from rincode.agent.tools.spawn import SpawnTool
 from rincode.config.schema import AgentDefaults
@@ -253,6 +257,240 @@ async def test_cancel_by_session_cancels_live_task(monkeypatch, trace_dir):
     run_span = next(span for span in _trace_spans(trace_dir) if span["name"] == "subagent.run")
     assert run_span["attributes"]["subagent.status"] == "cancelled"
     assert run_span["status"] == {"code": "ERROR", "message": "cancelled"}
+
+
+async def test_cancel_by_session_cancels_queued_and_running_tasks(monkeypatch, tmp_path):
+    mgr = SubagentManager(provider=_StubProvider(), workspace=tmp_path, state=tmp_path, max_concurrent=1)
+    monkeypatch.setattr(manager_mod, "build_executor", lambda *a, **k: _DummyExecutor())
+    entered = asyncio.Event()
+
+    async def _blocking_inner(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(mgr, "_run_subagent_inner", _blocking_inner)
+    mgr.set_submit(lambda req: None)
+    await mgr.spawn(task="running", session_key="sess")
+    await mgr.spawn(task="queued", session_key="sess")
+    await _settle(entered.is_set)
+    assert any(record["status"] == "queued" for record in mgr.list_tasks(session_key="sess"))
+
+    assert await mgr.cancel_by_session("sess") == 2
+    records = mgr.list_tasks(session_key="sess")
+    assert {record["status"] for record in records} == {"cancelled"}
+    assert all(record["delivery_state"] == "cancelled" for record in records)
+
+
+async def test_close_drains_tasks_and_refuses_new_spawns(monkeypatch, tmp_path):
+    mgr = SubagentManager(provider=_StubProvider(), workspace=tmp_path, state=tmp_path, max_concurrent=1)
+    monkeypatch.setattr(manager_mod, "build_executor", lambda *a, **k: _DummyExecutor())
+
+    async def _blocking_inner(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(mgr, "_run_subagent_inner", _blocking_inner)
+    mgr.set_submit(lambda req: None)
+    await mgr.spawn(task="long", session_key="sess")
+    await _settle(lambda: mgr.get_running_count() == 1)
+    await mgr.close()
+
+    assert mgr.get_running_count() == 0
+    assert (await mgr.spawn(task="later", session_key="sess")).failed is True
+    assert mgr.list_tasks(session_key="sess")[0]["status"] == "cancelled"
+
+
+async def test_deadline_stops_subagent_and_persists_failed_outcome(monkeypatch, tmp_path):
+    mgr = SubagentManager(
+        provider=_StubProvider(), workspace=tmp_path, state=tmp_path, max_concurrent=1, deadline_seconds=0.01
+    )
+    monkeypatch.setattr(manager_mod, "build_executor", lambda *a, **k: _DummyExecutor())
+
+    async def _slow_inner(*args, **kwargs):
+        await asyncio.sleep(1)
+        return SubagentOutcome(SubagentStatus.COMPLETED, "too late")
+
+    monkeypatch.setattr(mgr, "_run_subagent_inner", _slow_inner)
+    mgr.set_submit(lambda req: None)
+    await mgr.spawn(task="slow", session_key="sess")
+    (background_task,) = list(mgr._running_tasks.values())
+    outcome = await background_task
+
+    assert outcome.status is SubagentStatus.FAILED
+    assert "deadline exceeded" in outcome.result
+    record = mgr.list_tasks(session_key="sess")[0]
+    assert record["status"] == "failed"
+    assert record["delivery_state"] == "submitted"
+
+
+async def test_configured_iteration_limit_is_enforced(tmp_path):
+    class _ToolOnlyProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def get_default_model(self) -> str:
+            return "stub-model"
+
+        async def chat_with_retry(self, **kwargs) -> LLMResponse:
+            self.calls += 1
+            return LLMResponse(
+                content=None,
+                tool_calls=[ToolCallRequest(id=str(self.calls), name="missing", arguments={})],
+            )
+
+    provider = _ToolOnlyProvider()
+    mgr = SubagentManager(provider=provider, workspace=tmp_path, state=tmp_path, max_iterations=2)
+    outcome = await mgr._run_subagent_inner(
+        "bounded", "task", "label", {"channel": "cli", "chat_id": "direct", "session_key": "sess"}, object()
+    )
+
+    assert outcome.status is SubagentStatus.EXHAUSTED
+    assert provider.calls == 2
+
+
+async def test_request_budget_reserves_the_same_output_limit_sent_to_provider(tmp_path):
+    class _Provider:
+        generation = SimpleNamespace(max_tokens=123)
+
+        def get_default_model(self) -> str:
+            return "stub-model"
+
+        async def chat_with_retry(self, **kwargs) -> LLMResponse:
+            self.request = kwargs
+            return LLMResponse(content="done")
+
+    provider = _Provider()
+    mgr = SubagentManager(provider=provider, workspace=tmp_path, state=tmp_path, context_window_tokens=10_000)
+    outcome = await mgr._run_subagent_inner(
+        "budget", "task", "label", {"channel": "cli", "chat_id": "direct", "session_key": "sess"}, object()
+    )
+
+    assert outcome.status is SubagentStatus.COMPLETED
+    assert provider.request["max_tokens"] == 123
+
+
+async def test_subagent_inherits_disabled_tools(monkeypatch, tmp_path):
+    class _Provider:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def get_default_model(self) -> str:
+            return "stub-model"
+
+        async def chat_with_retry(self, **kwargs) -> LLMResponse:
+            self.calls.append(kwargs)
+            if len(self.calls) == 1:
+                return LLMResponse(
+                    content=None,
+                    tool_calls=[ToolCallRequest(id="write", name="write_file", arguments={"path": "x", "content": "x"})],
+                )
+            return LLMResponse(content="done")
+
+    provider = _Provider()
+    mgr = SubagentManager(provider=provider, workspace=tmp_path, state=tmp_path, disabled_tools={"write_file"})
+    monkeypatch.setattr(manager_mod, "build_executor", lambda *a, **k: _DummyExecutor())
+    mgr.set_submit(lambda req: None)
+    await mgr.spawn(task="do not write", session_key="sess")
+    (background_task,) = list(mgr._running_tasks.values())
+    assert (await background_task).status is SubagentStatus.COMPLETED
+
+    assert "write_file" not in {tool["function"]["name"] for tool in provider.calls[0]["tools"]}
+    assert "disabled by policy" in provider.calls[1]["messages"][-1]["content"]
+
+
+def test_reopen_marks_only_dead_owner_work_for_reconciliation(tmp_path):
+    first = SubagentManager(provider=_StubProvider(), workspace=tmp_path, state=tmp_path)
+    first._store.create(task_id="orphan", session_key="sess", label="interrupted work")
+    first._store.update("orphan", status="running")
+    first._store._conn.execute("UPDATE subagent_tasks SET owner_pid=-1 WHERE task_id='orphan'")
+    first._store._conn.commit()
+
+    reopened = SubagentManager(provider=_StubProvider(), workspace=tmp_path, state=tmp_path)
+    record = reopened.get_task("orphan", session_key="sess")
+
+    assert record == {
+        "task_id": "orphan",
+        "label": "interrupted work",
+        "status": "interrupted",
+        "delivery_state": "reconciliation_required",
+        "requires_reconciliation": True,
+        "result": None,
+    }
+    assert reopened.get_task("orphan", session_key="another-session") is None
+
+
+def test_reopen_marks_unconfirmed_terminal_delivery_without_losing_result(tmp_path):
+    first = SubagentManager(provider=_StubProvider(), workspace=tmp_path, state=tmp_path)
+    first._store.create(task_id="submitted", session_key="sess", label="finished work")
+    first._store.update("submitted", status="completed", result="result", delivery_status="submitted")
+    first._store._conn.execute("UPDATE subagent_tasks SET owner_pid=-1 WHERE task_id='submitted'")
+    first._store._conn.commit()
+
+    reopened = SubagentManager(provider=_StubProvider(), workspace=tmp_path, state=tmp_path)
+
+    assert reopened.get_task("submitted", session_key="sess") == {
+        "task_id": "submitted",
+        "label": "finished work",
+        "status": "completed",
+        "delivery_state": "reconciliation_required",
+        "requires_reconciliation": True,
+        "result": "result",
+    }
+
+
+def test_task_store_reopens_after_owner_process_exits(tmp_path):
+    child = (
+        "from pathlib import Path\n"
+        "from rincode.agent.subagent.task_store import SubagentTaskStore\n"
+        f"store = SubagentTaskStore(Path({str(tmp_path)!r}), 'child-owner')\n"
+        "store.create(task_id='child-task', session_key='sess', label='child work')\n"
+        "store.update('child-task', status='running')\n"
+    )
+    subprocess.run((sys.executable, "-c", child), check=True)
+
+    reopened = SubagentTaskStore(tmp_path, "reopened-owner")
+    try:
+        record = reopened.get("child-task", session_key="sess")
+    finally:
+        reopened.close()
+
+    assert record is not None
+    assert record["status"] == "interrupted"
+    assert record["delivery_status"] == "reconciliation_required"
+
+
+def test_task_store_redacts_common_explicit_credentials_in_label_and_result(tmp_path):
+    manager = SubagentManager(provider=_StubProvider(), workspace=tmp_path, state=tmp_path)
+    label_secret = "label-json-secret"
+    result_json_secret = "result-json-secret"
+    escaped_json_secret = "single ' quote and double \" quote"
+    bearer_secret = "bearer-secret"
+    query_secret = "query-secret"
+    manager._store.create(
+        task_id="redacted",
+        session_key="sess",
+        label=f'Inspect {{"api_key":"{label_secret}"}}',
+    )
+    manager._store.update(
+        "redacted",
+        result=(
+            f'{{"token": "{result_json_secret}"}}\n'
+            f"{json.dumps({'password': escaped_json_secret})}\n"
+            f"Authorization: Bearer {bearer_secret}\n"
+            f"https://example.test/path?api_key={query_secret}&page=1"
+        ),
+    )
+
+    record = manager.get_task("redacted", session_key="sess")
+
+    assert record is not None
+    persisted = f"{record['label']}\n{record['result']}"
+    for secret in (label_secret, result_json_secret, escaped_json_secret, bearer_secret, query_secret):
+        assert secret not in persisted
+    assert '"api_key":"[REDACTED]"' in record["label"]
+    assert '"token": "[REDACTED]"' in record["result"]
+    assert '"password": "[REDACTED]"' in record["result"]
+    assert "Authorization: [REDACTED]" in record["result"]
+    assert "https://example.test/path?api_key=[REDACTED]&page=1" in record["result"]
 
 
 async def test_announce_result_routes_to_tui_session_key(monkeypatch):

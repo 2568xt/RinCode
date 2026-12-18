@@ -104,6 +104,8 @@ class AgentDefaults(Base):
     # 自动恢复，不会永久阻止高强度的合法使用。按 session 分别计数，避免繁忙
     # session 限流其他 session。
     max_subagent_spawns_per_hour: int = Field(default=30, ge=1)
+    subagent_max_iterations: int = Field(default=15, ge=1)
+    subagent_timeout_seconds: float = Field(default=900, gt=0)
     # 空响应恢复：挽救模型未产生可见文本便结束、但实际上仍有内容可给出的 Turn，
     # 包括工具调用后为空或只有思考的情况，避免暴露无效的“无响应”结果。预算按 Turn 计算。
     empty_recovery_enabled: bool = True
@@ -302,14 +304,17 @@ class GatewayLogConfig(Base):
 class GatewayConfig(Base):
     """Long-running Gateway/Server Configuration。
 
-    Host/Port 决定 Listener，User/System Pools 控制 Lane Capacity，Send Retries 控制 Delivery Retry，Log Block
-    管理文件与 Console。配置不执行 Bind 或健康检查。
+    两个 Pool 限制同时运行的轮次。Outstanding 包括排队、等待执行槽位、执行中和注入的请求。
+    任一上限用尽时，新请求不会进入会话队列。
     """
 
     host: str = "0.0.0.0"
     port: int = 18790
-    user_pool: int = 4
-    system_pool: int = 2
+    user_pool: int = Field(default=4, ge=1)
+    system_pool: int = Field(default=2, ge=1)
+    max_user_outstanding: int = Field(default=128, ge=1, strict=True)
+    max_system_outstanding: int = Field(default=64, ge=1, strict=True)
+    max_conversation_outstanding: int = Field(default=16, ge=1, strict=True)
     send_max_retries: int = 3
     log: GatewayLogConfig = Field(default_factory=GatewayLogConfig)
 

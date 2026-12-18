@@ -156,6 +156,26 @@ describe('createChatStream — wedge defenses', () => {
     expect(getUiState().busy).toBe(false)
   })
 
+  it('keeps exhausted turns visibly incomplete while allowing continuation', async () => {
+    const fake = makeFakeRpc()
+    const stream = createChatStream({ rpcClient: fake, sessionKey: 'tui:default' })
+    await stream.attach()
+    patchUiState({ busy: true })
+    await stream.send('fix this')
+    fake.__pushEvent({
+      type: 'message.complete',
+      payload: {
+        turn_id: 'turn-1',
+        status: 'exhausted',
+        stop_reason: 'max_iterations',
+        usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }
+      }
+    })
+    expect(getUiState().busy).toBe(false)
+    expect(getUiState().status).toContain('执行上限')
+    expect(stream.isTurnActive()).toBe(false)
+  })
+
   it('appends a subagent delivery without binding it to the active user Turn', async () => {
     const appended: Msg[] = []
     const fake = makeFakeRpc()
